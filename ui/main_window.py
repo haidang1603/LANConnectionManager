@@ -11,69 +11,46 @@ from PySide6.QtCore import Qt, QTimer, QPropertyAnimation, QRect
 from PySide6.QtGui import QFont, QIcon
 
 from app.config import config
-from app.constants import NAV_ITEMS, DARK_THEME, LIGHT_THEME
+from app.constants import NAV_ITEMS
+from network.network_utils import get_local_ip, get_active_interface
 from database.database import DatabaseManager
 from services.device_service import DeviceService
 from services.connection_service import ConnectionService
 from services.monitoring_service import MonitoringService
 from network.traffic_monitor import TrafficMonitor
 
+from ui.components import AppSidebar, NotificationToast
+from ui.header import AppHeader
+from ui.themes import get_theme_manager
 from ui.dashboard import DashboardPage
+from ui.admin_page import AdminPage
 from ui.devices_page import DevicesPage
 from ui.connections_page import ConnectionsPage
 from ui.monitor_page import MonitorPage
 from ui.logs_page import LogsPage
 from ui.settings_page import SettingsPage
+from ui.utilities_page import UtilitiesPage
+from ui.topology_page import TopologyPage
+from ui.alerts_page import AlertsPage
 
 logger = logging.getLogger(__name__)
 
 
-class ToastNotification(QFrame):
-    """Animated toast notification widget."""
+class ToastNotification(NotificationToast):
+    """Backwards-compatible toast wrapper delegating to NotificationToast."""
 
     def __init__(self, parent, message: str, toast_type: str = "info"):
-        super().__init__(parent)
-        self.setObjectName(f"toast_{toast_type}")
-        self.setFixedHeight(50)
-        self.setMinimumWidth(300)
-        self.setMaximumWidth(450)
-
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(16, 8, 16, 8)
-
-        icons = {"success": "✅", "error": "❌", "warning": "⚠️", "info": "ℹ️"}
-        icon_label = QLabel(icons.get(toast_type, "ℹ️"))
-        icon_label.setFont(QFont("Segoe UI Emoji", 14))
-        layout.addWidget(icon_label)
-
-        msg_label = QLabel(message)
-        msg_label.setWordWrap(True)
-        layout.addWidget(msg_label, 1)
-
-        close_btn = QPushButton("✕")
-        close_btn.setObjectName("icon_button")
-        close_btn.setFixedSize(24, 24)
-        close_btn.clicked.connect(self._hide_toast)
-        layout.addWidget(close_btn)
-
-        # Auto-hide timer
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.timeout.connect(self._hide_toast)
-        self._timer.start(4000)
-
-    def _hide_toast(self):
-        self.setVisible(False)
-        self.deleteLater()
+        variant_map = {"error": "danger", "success": "success", "warning": "warning", "info": "info"}
+        super().__init__(message=message, variant=variant_map.get(toast_type, "info"), parent=parent)
 
 
 class MainWindow(QMainWindow):
-    """Main application window with sidebar navigation."""
+    """Main application window with collapsible sidebar navigation and theme management."""
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(config.app_name)
-        self.setMinimumSize(1024, 700)
+        self.setWindowTitle("LAN Connection Manager")
+        self.setMinimumSize(1100, 680)
         self.resize(config.window_width, config.window_height)
 
         # Initialize services
@@ -83,8 +60,18 @@ class MainWindow(QMainWindow):
         self.monitoring_service = MonitoringService(self.db)
         self.traffic_monitor = TrafficMonitor()
 
-        # Current theme
-        self._current_theme = config.theme
+        # Centralized ThemeManager & LanguageManager
+        self._theme_mgr = get_theme_manager(config.theme)
+        self._current_theme = self._theme_mgr.current_theme
+        from app.i18n import get_language_manager
+        from database.repository import SettingsRepository
+        saved_lang = None
+        try:
+            saved_lang = SettingsRepository(self.db).get("language", None)
+        except Exception:
+            pass
+        self._lang_mgr = get_language_manager(saved_lang)
+        self._current_page_key = "dashboard"
 
         # Build UI
         self._setup_ui()
@@ -104,48 +91,19 @@ class MainWindow(QMainWindow):
     def _setup_ui(self) -> None:
         """Build the main window layout."""
         central = QWidget()
+        central.setObjectName("centralContainer")
         self.setCentralWidget(central)
         main_layout = QHBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
 
-        # ─── Sidebar ────────────────────────────
-        sidebar = QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar_layout = QVBoxLayout(sidebar)
-        sidebar_layout.setContentsMargins(0, 0, 0, 0)
-        sidebar_layout.setSpacing(0)
-
-        # App title
-        title = QLabel("🌐 LAN Manager")
-        title.setObjectName("sidebar_title")
-        sidebar_layout.addWidget(title)
-
-        subtitle = QLabel(f"v{config.app_version}")
-        subtitle.setObjectName("sidebar_subtitle")
-        sidebar_layout.addWidget(subtitle)
-
-        # Navigation buttons
-        self._nav_buttons: dict[str, QPushButton] = {}
-        for key, label, icon in NAV_ITEMS:
-            btn = QPushButton(f"  {icon}  {label}")
-            btn.setObjectName("nav_button")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setProperty("active", False)
-            btn.clicked.connect(lambda checked, k=key: self._navigate(k))
-            sidebar_layout.addWidget(btn)
-            self._nav_buttons[key] = btn
-
-        sidebar_layout.addStretch()
-
-        # Theme toggle at bottom
-        self._theme_btn = QPushButton("  🌙  Dark Mode")
-        self._theme_btn.setObjectName("nav_button")
-        self._theme_btn.setCursor(Qt.PointingHandCursor)
-        self._theme_btn.clicked.connect(self._toggle_theme)
-        sidebar_layout.addWidget(self._theme_btn)
-
-        main_layout.addWidget(sidebar)
+        # ─── Collapsible Sidebar ────────────────
+        self._sidebar = AppSidebar(NAV_ITEMS, parent=central)
+        self._sidebar.nav_clicked.connect(self._navigate)
+        self._nav_buttons = self._sidebar.buttons()
+        self._host_ip_label = self._sidebar.host_label()
+        self._update_host_ip()
+        main_layout.addWidget(self._sidebar)
 
         # ─── Content Area ───────────────────────
         content_area = QFrame()
@@ -154,18 +112,34 @@ class MainWindow(QMainWindow):
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
 
+        # Top Header Bar
+        self._header = AppHeader(current_user="admin", user_role="Administrator")
+        self._header.refresh_clicked.connect(self._refresh_current_page)
+        self._header.theme_toggled.connect(self._toggle_theme)
+        self._header.scan_requested.connect(self._on_quick_scan)
+        self._header.alerts_clicked.connect(lambda: self._navigate("alerts"))
+        content_layout.addWidget(self._header)
+
         # Stacked widget for pages
         self._stack = QStackedWidget()
+        self._stack.setObjectName("pageStack")
+
         self._pages: dict[str, QWidget] = {}
 
         # Create pages
         self._pages['dashboard'] = DashboardPage(
             self.device_service, self.monitoring_service, self.traffic_monitor
         )
-        self._pages['devices'] = DevicesPage(self.device_service)
-        self._pages['connections'] = ConnectionsPage(
-            self.connection_service, self.monitoring_service
+        self._pages['admin'] = AdminPage(
+            self.db, self.device_service, self.monitoring_service, self.traffic_monitor
         )
+        self._pages['devices'] = DevicesPage(self.device_service, self.db)
+        self._pages['topology'] = TopologyPage(self.db)
+        self._pages['alerts'] = AlertsPage(self.db)
+        self._pages['connections'] = ConnectionsPage(
+            self.connection_service, self.monitoring_service, db=self.db
+        )
+        self._pages['utilities'] = UtilitiesPage()
         self._pages['monitor'] = MonitorPage(self.traffic_monitor)
         self._pages['logs'] = LogsPage(self.monitoring_service)
         self._pages['settings'] = SettingsPage(self.db)
@@ -173,23 +147,64 @@ class MainWindow(QMainWindow):
         for page in self._pages.values():
             self._stack.addWidget(page)
 
-        content_layout.addWidget(self._stack)
+        content_layout.addWidget(self._stack, 1)
         main_layout.addWidget(content_area, 1)
 
         # ─── Status Bar ─────────────────────────
         status_bar = QStatusBar()
         self.setStatusBar(status_bar)
-        status_bar.showMessage("Ready")
+        try:
+            iface = get_active_interface()
+            if iface:
+                status_bar.showMessage(
+                    f"  ●  ONLINE  │  IF: {iface.get('name','N/A')}  │  IP: {iface.get('ipv4','N/A')}  │  NET: {iface.get('netmask','N/A')}"
+                )
+            else:
+                status_bar.showMessage("  ●  Ready")
+        except Exception:
+            status_bar.showMessage("  ●  Ready")
 
         # Navigate to dashboard by default
         self._navigate("dashboard")
 
+    def _refresh_current_page(self) -> None:
+        """Trigger refresh on the currently visible page."""
+        current = self._stack.currentWidget()
+        if hasattr(current, 'refresh'):
+            current.refresh()
+        if hasattr(self, '_header'):
+            self._header.update_network_info()
+        self._update_host_ip()
+
+    def _toggle_theme(self) -> None:
+        """Toggle between dark and light themes."""
+        new_theme = "light" if self._current_theme == "dark" else "dark"
+        self._apply_theme(new_theme)
+
     def _connect_signals(self) -> None:
         """Connect inter-page signals."""
+        # Language Manager signal
+        self._lang_mgr.language_changed.connect(self._on_language_changed)
+
         # Settings page theme change
         settings_page = self._pages.get('settings')
         if settings_page and hasattr(settings_page, 'theme_changed'):
             settings_page.theme_changed.connect(self._apply_theme)
+
+        # Connect admin policy change to chat moderation in connections page
+        admin_page = self._pages.get('admin')
+        conn_page = self._pages.get('connections')
+        if admin_page and conn_page:
+            admin_page.policy_changed.connect(
+                lambda user, allow: conn_page.set_chat_restricted(not allow)
+                if hasattr(conn_page, '_chat_username') and conn_page._chat_username.text().strip() == user
+                else None
+            )
+
+        # Connect dashboard quick action navigation
+        dashboard_page = self._pages.get('dashboard')
+        if dashboard_page and hasattr(dashboard_page, 'navigate_requested'):
+            dashboard_page.navigate_requested.connect(self._navigate)
 
         # Connect toast signals from pages
         for page in self._pages.values():
@@ -199,6 +214,13 @@ class MainWindow(QMainWindow):
                 except Exception:
                     pass
 
+    def _on_quick_scan(self) -> None:
+        """Navigate to Devices page and trigger a scan."""
+        self._navigate("devices")
+        devices_page = self._pages.get("devices")
+        if devices_page and hasattr(devices_page, "_start_scan"):
+            devices_page._start_scan()
+
     def _navigate(self, key: str) -> None:
         """Navigate to a page.
 
@@ -206,13 +228,20 @@ class MainWindow(QMainWindow):
             key: Page key from NAV_ITEMS.
         """
         if key in self._pages:
+            self._current_page_key = key
             self._stack.setCurrentWidget(self._pages[key])
 
-            # Update active state
-            for k, btn in self._nav_buttons.items():
-                btn.setProperty("active", k == key)
-                btn.style().unpolish(btn)
-                btn.style().polish(btn)
+            # Update active state via AppSidebar
+            if hasattr(self, "_sidebar"):
+                self._sidebar.set_active(key)
+            else:
+                for k, btn in self._nav_buttons.items():
+                    btn.setProperty("active", k == key)
+                    btn.style().unpolish(btn)
+                    btn.style().polish(btn)
+
+            # Update header title & breadcrumb (translated)
+            self._update_header_for_page(key)
 
             # Refresh page data
             page = self._pages[key]
@@ -220,38 +249,63 @@ class MainWindow(QMainWindow):
                 page.refresh()
 
             self.statusBar().showMessage(
-                f"Page: {key.capitalize()}"
+                f"{self._lang_mgr.tr_key(f'nav.{key}')}"
             )
 
-    def _toggle_theme(self) -> None:
-        """Toggle between dark and light themes."""
-        new_theme = "light" if self._current_theme == "dark" else "dark"
-        self._apply_theme(new_theme)
+    def _update_header_for_page(self, key: str) -> None:
+        """Update header title and breadcrumb for a page key in the active language."""
+        if not hasattr(self, "_header"):
+            return
+        t_key = f"page.{key}.title"
+        c_key = f"page.{key}.crumb"
+        p_title = self._lang_mgr.tr_key(t_key)
+        p_crumb = self._lang_mgr.tr_key(c_key)
+        if p_title == t_key:
+            p_title = key.capitalize()
+        if p_crumb == c_key:
+            p_crumb = "LAN COMMAND CONSOLE"
+        self._header.set_title(p_title, p_crumb)
+
+    def _on_language_changed(self, lang: str) -> None:
+        """Update header and persist language choice when language switches."""
+        self._update_header_for_page(self._current_page_key)
+        from database.repository import SettingsRepository
+        try:
+            SettingsRepository(self.db).set("language", lang, "appearance")
+        except Exception:
+            pass
+
+    def _update_host_ip(self) -> None:
+        """Update host IP display in sidebar."""
+        try:
+            iface = get_active_interface()
+            if iface:
+                self._host_ip_label.setText(
+                    f"  {iface.get('ipv4', 'N/A')}"
+                )
+            else:
+                self._host_ip_label.setText("  N/A")
+        except Exception:
+            self._host_ip_label.setText("  N/A")
 
     def _apply_theme(self, theme: str) -> None:
-        """Apply a theme stylesheet.
+        """Apply a theme stylesheet via ThemeManager.
 
         Args:
             theme: 'dark' or 'light'.
         """
-        self._current_theme = theme
-        stylesheet = DARK_THEME if theme == "dark" else LIGHT_THEME
-        QApplication.instance().setStyleSheet(stylesheet)
-
-        if theme == "dark":
-            self._theme_btn.setText("  ☀️  Light Mode")
-        else:
-            self._theme_btn.setText("  🌙  Dark Mode")
+        self._current_theme = self._theme_mgr.set_theme(theme)
+        self._update_host_ip()
 
         # Save preference
         from database.repository import SettingsRepository
         try:
             settings_repo = SettingsRepository(self.db)
-            settings_repo.set("theme", theme, "appearance")
+            settings_repo.set("theme", self._current_theme, "appearance")
         except Exception:
             pass
 
-        logger.info("Theme changed to %s", theme)
+        logger.info("Theme changed to %s", self._current_theme)
 
     def _show_toast(self, message: str, toast_type: str = "info") -> None:
         """Show a toast notification.

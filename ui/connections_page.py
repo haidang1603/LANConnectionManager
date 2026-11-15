@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QScrollArea, QSplitter
 )
 from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QBrush
 
 from services.connection_service import ConnectionService
 from services.monitoring_service import MonitoringService
@@ -18,8 +19,8 @@ from network.socket_manager import (
     FileTransferServer, FileTransferClient,
     LANChatServer, LANChatClient
 )
-from network.network_utils import get_local_ip
-from utils.validators import validate_ip, validate_port
+from network.network_utils import get_local_ip, get_local_ips, format_ip_port
+from utils.validators import validate_ip, validate_ip_or_hostname, validate_port
 from utils.helpers import format_bytes, format_speed, get_timestamp
 
 logger = logging.getLogger(__name__)
@@ -31,10 +32,12 @@ class ConnectionsPage(QWidget):
     show_toast = Signal(str, str)
 
     def __init__(self, connection_service: ConnectionService,
-                 monitoring_service: MonitoringService, parent=None):
+                 monitoring_service: MonitoringService,
+                 db=None, parent=None):
         super().__init__(parent)
         self._conn_service = connection_service
         self._mon_service = monitoring_service
+        self.db = db
 
         # Network components
         self._tcp_server = TCPServer()
@@ -44,6 +47,32 @@ class ConnectionsPage(QWidget):
         self._file_client = FileTransferClient()
         self._chat_server = LANChatServer()
         self._chat_client = LANChatClient()
+
+        # Attach database services if available
+        if self.db:
+            try:
+                from services.member_service import MemberService
+                from services.chat_moderation_service import ChatModerationService
+                from services.block_service import BlockManagementService
+                from services.audit_service import AuditService
+                from services.resource_policy_service import ResourcePolicyService
+
+                self._audit_service = AuditService(self.db)
+                self._member_service = MemberService(self.db, self._audit_service)
+                self._chat_mod_service = ChatModerationService(self.db, self._audit_service)
+                self._block_service = BlockManagementService(self.db, self._audit_service)
+                self._policy_service = ResourcePolicyService(self.db, self._audit_service)
+
+                self._chat_server.attach_services(
+                    self.db, self._member_service, self._chat_mod_service,
+                    self._block_service, self._audit_service
+                )
+                self._file_server.attach_services(
+                    self.db, self._policy_service, self._block_service,
+                    self._audit_service, self._member_service
+                )
+            except Exception as e:
+                logger.error("Failed to attach services to socket managers: %s", e)
 
         self._setup_ui()
         self._connect_signals()
@@ -58,7 +87,7 @@ class ConnectionsPage(QWidget):
         title.setObjectName("page_title")
         layout.addWidget(title)
 
-        subtitle = QLabel("Manage network connections, TCP/UDP, chat, and file transfers")
+        subtitle = QLabel("tcp.monitor | udp.monitor | chat | file.transfer")
         subtitle.setObjectName("page_subtitle")
         layout.addWidget(subtitle)
 
@@ -104,6 +133,7 @@ class ConnectionsPage(QWidget):
         self._conn_table = QTableWidget()
         self._conn_table.setAlternatingRowColors(True)
         self._conn_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._conn_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._conn_table.setSortingEnabled(True)
         self._conn_table.setColumnCount(8)
         self._conn_table.setHorizontalHeaderLabels([
@@ -122,6 +152,23 @@ class ConnectionsPage(QWidget):
 
     # ─── Tab 2: TCP Server ───────────────────────────────────────
 
+    @staticmethod
+    def _create_ip_version_combo() -> QComboBox:
+        """Create a standardized Dual-Stack IP version selector."""
+        combo = QComboBox()
+        combo.addItems(["Auto (Dual-Stack)", "IPv4", "IPv6"])
+        return combo
+
+    @staticmethod
+    def _ip_ver_value(combo: QComboBox) -> str:
+        """Convert IP version combo selection to 'auto', 'ipv4', or 'ipv6'."""
+        idx = combo.currentIndex()
+        if idx == 1:
+            return "ipv4"
+        if idx == 2:
+            return "ipv6"
+        return "auto"
+
     def _create_tcp_server_tab(self) -> QWidget:
         """Create TCP server tab."""
         widget = QWidget()
@@ -132,9 +179,14 @@ class ConnectionsPage(QWidget):
         config_row = QHBoxLayout()
         config_row.addWidget(QLabel("Port:"))
         self._server_port = QSpinBox()
+        self._server_port.setButtonSymbols(QSpinBox.NoButtons)
         self._server_port.setRange(1, 65535)
         self._server_port.setValue(5000)
         config_row.addWidget(self._server_port)
+
+        config_row.addWidget(QLabel("IP Version:"))
+        self._server_ip_ver = self._create_ip_version_combo()
+        config_row.addWidget(self._server_ip_ver)
 
         self._server_status = QLabel("⬛ Stopped")
         config_row.addWidget(self._server_status)
@@ -155,6 +207,7 @@ class ConnectionsPage(QWidget):
         cl = QVBoxLayout(client_panel)
         cl.addWidget(QLabel("Connected Clients"))
         self._client_list = QTableWidget()
+        self._client_list.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._client_list.setColumnCount(1)
         self._client_list.setHorizontalHeaderLabels(["Address"])
         self._client_list.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -198,16 +251,21 @@ class ConnectionsPage(QWidget):
 
         # Connection
         conn_row = QHBoxLayout()
-        conn_row.addWidget(QLabel("Server IP:"))
+        conn_row.addWidget(QLabel("Host / IP:"))
         self._client_ip = QLineEdit()
-        self._client_ip.setPlaceholderText("192.168.1.x")
+        self._client_ip.setPlaceholderText("IPv4, IPv6 (e.g. ::1), or hostname")
         conn_row.addWidget(self._client_ip)
 
         conn_row.addWidget(QLabel("Port:"))
         self._client_port = QSpinBox()
+        self._client_port.setButtonSymbols(QSpinBox.NoButtons)
         self._client_port.setRange(1, 65535)
         self._client_port.setValue(5000)
         conn_row.addWidget(self._client_port)
+
+        conn_row.addWidget(QLabel("IP Ver:"))
+        self._client_ip_ver = self._create_ip_version_combo()
+        conn_row.addWidget(self._client_ip_ver)
 
         self._client_status = QLabel("⬛ Disconnected")
         conn_row.addWidget(self._client_status)
@@ -251,9 +309,14 @@ class ConnectionsPage(QWidget):
         listener_row = QHBoxLayout()
         listener_row.addWidget(QLabel("Listen Port:"))
         self._udp_port = QSpinBox()
+        self._udp_port.setButtonSymbols(QSpinBox.NoButtons)
         self._udp_port.setRange(1, 65535)
         self._udp_port.setValue(5001)
         listener_row.addWidget(self._udp_port)
+
+        listener_row.addWidget(QLabel("IP Ver:"))
+        self._udp_ip_ver = self._create_ip_version_combo()
+        listener_row.addWidget(self._udp_ip_ver)
 
         self._udp_status = QLabel("⬛ Stopped")
         listener_row.addWidget(self._udp_status)
@@ -277,13 +340,14 @@ class ConnectionsPage(QWidget):
         sl.addWidget(QLabel("Send UDP Message"))
 
         target_row = QHBoxLayout()
-        target_row.addWidget(QLabel("Target IP:"))
+        target_row.addWidget(QLabel("Target Host/IP:"))
         self._udp_target_ip = QLineEdit()
-        self._udp_target_ip.setPlaceholderText("192.168.1.x")
+        self._udp_target_ip.setPlaceholderText("IPv4, IPv6 (e.g. ::1), or hostname")
         target_row.addWidget(self._udp_target_ip)
 
         target_row.addWidget(QLabel("Port:"))
         self._udp_target_port = QSpinBox()
+        self._udp_target_port.setButtonSymbols(QSpinBox.NoButtons)
         self._udp_target_port.setRange(1, 65535)
         self._udp_target_port.setValue(5001)
         target_row.addWidget(self._udp_target_port)
@@ -320,18 +384,23 @@ class ConnectionsPage(QWidget):
 
         config_row.addWidget(QLabel("Port:"))
         self._chat_port = QSpinBox()
+        self._chat_port.setButtonSymbols(QSpinBox.NoButtons)
         self._chat_port.setRange(1, 65535)
         self._chat_port.setValue(5002)
         config_row.addWidget(self._chat_port)
+
+        config_row.addWidget(QLabel("IP Ver:"))
+        self._chat_ip_ver = self._create_ip_version_combo()
+        config_row.addWidget(self._chat_ip_ver)
 
         self._chat_server_btn = QPushButton("▶️ Host Chat")
         self._chat_server_btn.clicked.connect(self._toggle_chat_server)
         config_row.addWidget(self._chat_server_btn)
 
-        config_row.addWidget(QLabel("  |  Server IP:"))
+        config_row.addWidget(QLabel("  |  Host/IP:"))
         self._chat_server_ip = QLineEdit()
-        self._chat_server_ip.setPlaceholderText("192.168.1.x")
-        self._chat_server_ip.setMaximumWidth(150)
+        self._chat_server_ip.setPlaceholderText("IPv4, IPv6, or hostname")
+        self._chat_server_ip.setMaximumWidth(170)
         config_row.addWidget(self._chat_server_ip)
 
         self._chat_connect_btn = QPushButton("🔗 Join Chat")
@@ -347,6 +416,14 @@ class ConnectionsPage(QWidget):
         self._chat_display = QTextEdit()
         self._chat_display.setReadOnly(True)
         layout.addWidget(self._chat_display, 1)
+
+        # Chat restriction warning banner
+        self._chat_warning_label = QLabel("⚠️ You are currently muted/banned from sending messages.")
+        self._chat_warning_label.setStyleSheet(
+            "background-color: #3b1111; color: #ff6b6b; border: 1px solid #ff3333; padding: 8px; border-radius: 4px; font-weight: bold;"
+        )
+        self._chat_warning_label.setVisible(False)
+        layout.addWidget(self._chat_warning_label)
 
         # Chat input
         input_row = QHBoxLayout()
@@ -381,9 +458,14 @@ class ConnectionsPage(QWidget):
         recv_row = QHBoxLayout()
         recv_row.addWidget(QLabel("Port:"))
         self._file_recv_port = QSpinBox()
+        self._file_recv_port.setButtonSymbols(QSpinBox.NoButtons)
         self._file_recv_port.setRange(1, 65535)
         self._file_recv_port.setValue(5003)
         recv_row.addWidget(self._file_recv_port)
+
+        recv_row.addWidget(QLabel("IP Ver:"))
+        self._file_ip_ver = self._create_ip_version_combo()
+        recv_row.addWidget(self._file_ip_ver)
 
         self._file_recv_status = QLabel("⬛ Not listening")
         recv_row.addWidget(self._file_recv_status)
@@ -407,16 +489,24 @@ class ConnectionsPage(QWidget):
         sl.addWidget(QLabel("📤 Send File"))
 
         target_row = QHBoxLayout()
-        target_row.addWidget(QLabel("Target IP:"))
+        target_row.addWidget(QLabel("Target Host/IP:"))
         self._file_target_ip = QLineEdit()
-        self._file_target_ip.setPlaceholderText("192.168.1.x")
+        self._file_target_ip.setPlaceholderText("IPv4, IPv6, or hostname")
         target_row.addWidget(self._file_target_ip)
 
         target_row.addWidget(QLabel("Port:"))
         self._file_target_port = QSpinBox()
+        self._file_target_port.setButtonSymbols(QSpinBox.NoButtons)
         self._file_target_port.setRange(1, 65535)
         self._file_target_port.setValue(5003)
         target_row.addWidget(self._file_target_port)
+
+        target_row.addWidget(QLabel("Sender:"))
+        self._file_sender_user = QLineEdit()
+        self._file_sender_user.setPlaceholderText("username")
+        self._file_sender_user.setText("user1")
+        self._file_sender_user.setMaximumWidth(120)
+        target_row.addWidget(self._file_sender_user)
         sl.addLayout(target_row)
 
         file_row = QHBoxLayout()
@@ -496,16 +586,18 @@ class ConnectionsPage(QWidget):
         self._chat_server.user_joined.connect(self._on_chat_user_joined)
         self._chat_server.user_left.connect(self._on_chat_user_left)
         self._chat_server.chat_error.connect(self._on_chat_error)
+        self._chat_server.user_restricted.connect(self._on_server_user_restricted)
 
         self._chat_client.connected.connect(self._on_chat_client_connected)
         self._chat_client.disconnected.connect(self._on_chat_client_disconnected)
         self._chat_client.chat_message.connect(self._on_chat_message_client)
         self._chat_client.chat_error.connect(self._on_chat_error)
+        self._chat_client.policy_updated.connect(self._on_chat_policy_updated)
 
     # ─── Active Connections Logic ────────────────────────────────
 
     def _refresh_active(self) -> None:
-        """Refresh active connections table."""
+        """Refresh active connections table with color coding."""
         proto_filter = self._conn_filter.currentText()
         proto = None if proto_filter == "All" else proto_filter
         connections = self._mon_service.get_active_connections(proto)
@@ -513,18 +605,69 @@ class ConnectionsPage(QWidget):
         self._conn_table.setSortingEnabled(False)
         self._conn_table.setRowCount(0)
 
+        # Connection state colors
+        state_colors = {
+            "ESTABLISHED": "#00ff88",
+            "LISTEN":      "#00d4ff",
+            "TIME_WAIT":   "#ff8c00",
+            "CLOSE_WAIT":  "#ff8c00",
+            "SYN_SENT":    "#ffdd44",
+            "SYN_RECEIVED": "#ffdd44",
+            "FIN_WAIT_1":  "#ff6633",
+            "FIN_WAIT_2":  "#ff6633",
+            "LAST_ACK":    "#ff3333",
+            "CLOSED":      "#5a7a9a",
+            "NONE":        "#3a5a7a",
+        }
+
+        mono_font = QFont()
+        mono_font.setFamilies(["JetBrains Mono", "Cascadia Code", "Consolas"])
+        mono_font.setPointSize(11)
+
         for conn in connections:
             row = self._conn_table.rowCount()
             self._conn_table.insertRow(row)
-            self._conn_table.setItem(row, 0, QTableWidgetItem(conn.local_address))
-            self._conn_table.setItem(row, 1, QTableWidgetItem(str(conn.local_port)))
-            self._conn_table.setItem(row, 2, QTableWidgetItem(conn.remote_address))
-            self._conn_table.setItem(row, 3, QTableWidgetItem(str(conn.remote_port)))
-            self._conn_table.setItem(row, 4, QTableWidgetItem(conn.protocol))
-            self._conn_table.setItem(row, 5, QTableWidgetItem(conn.state))
-            self._conn_table.setItem(row, 6, QTableWidgetItem(
+
+            # Local Address (monospace + cyan)
+            local_addr_item = QTableWidgetItem(conn.local_address)
+            local_addr_item.setFont(mono_font)
+            local_addr_item.setForeground(QBrush(QColor("#00d4ff")))
+            self._conn_table.setItem(row, 0, local_addr_item)
+
+            # Local Port (monospace + purple)
+            local_port_item = QTableWidgetItem(str(conn.local_port))
+            local_port_item.setFont(mono_font)
+            local_port_item.setForeground(QBrush(QColor("#b8a0ff")))
+            self._conn_table.setItem(row, 1, local_port_item)
+
+            # Remote Address (monospace + muted)
+            remote_addr_item = QTableWidgetItem(conn.remote_address)
+            remote_addr_item.setFont(mono_font)
+            remote_addr_item.setForeground(QBrush(QColor("#7a9cbf")))
+            self._conn_table.setItem(row, 2, remote_addr_item)
+
+            # Remote Port
+            remote_port_item = QTableWidgetItem(str(conn.remote_port))
+            remote_port_item.setFont(mono_font)
+            remote_port_item.setForeground(QBrush(QColor("#b8a0ff")))
+            self._conn_table.setItem(row, 3, remote_port_item)
+
+            # Protocol badge
+            from ui.components import StatusBadge
+            self._conn_table.setCellWidget(row, 4, StatusBadge(conn.protocol, conn.protocol))
+
+            # State badge
+            self._conn_table.setCellWidget(row, 5, StatusBadge(conn.state, conn.state))
+
+            # PID
+            pid_item = QTableWidgetItem(
                 str(conn.pid) if conn.pid else "N/A"
-            ))
+            )
+            pid_item.setForeground(QBrush(QColor("#5a7a9a")))
+            pid_item.setFont(mono_font)
+            self._conn_table.setItem(row, 6, pid_item)
+
+            # Process name
             self._conn_table.setItem(row, 7, QTableWidgetItem(conn.process_name))
 
         self._conn_table.setSortingEnabled(True)
@@ -548,7 +691,8 @@ class ConnectionsPage(QWidget):
             self._tcp_server.stop()
         else:
             port = self._server_port.value()
-            self._tcp_server.configure(port=port)
+            ip_ver = self._ip_ver_value(self._server_ip_ver)
+            self._tcp_server.configure(port=port, ip_version=ip_ver)
             self._tcp_server.start()
 
     def _on_server_started(self, port: int) -> None:
@@ -558,8 +702,10 @@ class ConnectionsPage(QWidget):
         self._start_server_btn.style().unpolish(self._start_server_btn)
         self._start_server_btn.style().polish(self._start_server_btn)
         self._server_log.append(f"[{get_timestamp()}] Server started on port {port}")
-        local_ip = get_local_ip()
-        self._server_log.append(f"[{get_timestamp()}] Listening at {local_ip}:{port}")
+        ips = get_local_ips()
+        self._server_log.append(f"[{get_timestamp()}] Listening IPv4: {format_ip_port(ips['ipv4'], port)}")
+        if ips.get('ipv6'):
+            self._server_log.append(f"[{get_timestamp()}] Listening IPv6: {format_ip_port(ips['ipv6'], port)}")
 
     def _on_server_stopped(self) -> None:
         self._server_status.setText("⬛ Stopped")
@@ -607,10 +753,14 @@ class ConnectionsPage(QWidget):
         else:
             ip = self._client_ip.text().strip()
             port = self._client_port.value()
-            if not validate_ip(ip):
-                self.show_toast.emit("Invalid IP address", "error")
+            ip_ver = self._ip_ver_value(self._client_ip_ver)
+            if not validate_ip_or_hostname(ip):
+                self.show_toast.emit("Invalid IPv4, IPv6, or hostname", "error")
                 return
-            self._tcp_client.configure(ip, port)
+            # Wait for previous thread to finish if still running
+            if self._tcp_client.isRunning():
+                self._tcp_client.wait(2000)
+            self._tcp_client.configure(ip, port, ip_version=ip_ver)
             self._tcp_client.start()
 
     def _on_client_connected_to_server(self, addr: str) -> None:
@@ -654,7 +804,8 @@ class ConnectionsPage(QWidget):
             self._udp_manager.stop()
         else:
             port = self._udp_port.value()
-            self._udp_manager.configure(port=port)
+            ip_ver = self._ip_ver_value(self._udp_ip_ver)
+            self._udp_manager.configure(port=port, ip_version=ip_ver)
             self._udp_manager.start()
 
     def _on_udp_started(self, port: int) -> None:
@@ -684,15 +835,16 @@ class ConnectionsPage(QWidget):
         ip = self._udp_target_ip.text().strip()
         port = self._udp_target_port.value()
         msg = self._udp_msg_input.text().strip()
+        ip_ver = self._ip_ver_value(self._udp_ip_ver)
 
-        if not validate_ip(ip):
-            self.show_toast.emit("Invalid target IP", "error")
+        if not validate_ip_or_hostname(ip):
+            self.show_toast.emit("Invalid target IPv4, IPv6, or hostname", "error")
             return
         if not msg:
             return
 
-        if self._udp_manager.send_message(ip, port, msg):
-            self._udp_log.append(f"[{get_timestamp()}] To {ip}:{port}: {msg}")
+        if self._udp_manager.send_message(ip, port, msg, ip_version=ip_ver):
+            self._udp_log.append(f"[{get_timestamp()}] To {format_ip_port(ip, port)}: {msg}")
             self._udp_msg_input.clear()
 
     # ─── Chat Logic ──────────────────────────────────────────────
@@ -702,7 +854,8 @@ class ConnectionsPage(QWidget):
             self._chat_server.stop()
         else:
             port = self._chat_port.value()
-            self._chat_server.configure(port=port)
+            ip_ver = self._ip_ver_value(self._chat_ip_ver)
+            self._chat_server.configure(port=port, ip_version=ip_ver)
             self._chat_server.start()
 
     def _toggle_chat_client(self) -> None:
@@ -712,21 +865,28 @@ class ConnectionsPage(QWidget):
             ip = self._chat_server_ip.text().strip()
             port = self._chat_port.value()
             username = self._chat_username.text().strip() or "User"
-            if not validate_ip(ip):
-                self.show_toast.emit("Invalid server IP", "error")
+            ip_ver = self._ip_ver_value(self._chat_ip_ver)
+            if not validate_ip_or_hostname(ip):
+                self.show_toast.emit("Invalid server IPv4, IPv6, or hostname", "error")
                 return
-            self._chat_client.configure(ip, port, username)
+            # Wait for previous thread to finish if still running
+            if self._chat_client.isRunning():
+                self._chat_client.wait(2000)
+            self._chat_client.configure(ip, port, username, ip_version=ip_ver)
             self._chat_client.start()
 
     def _on_chat_server_started(self, port: int) -> None:
-        local_ip = get_local_ip()
-        self._chat_status.setText(f"🟢 Hosting on {local_ip}:{port}")
+        ips = get_local_ips()
+        v4_ep = format_ip_port(ips['ipv4'], port)
+        v6_ep = format_ip_port(ips['ipv6'], port) if ips.get('ipv6') else ""
+        self._chat_status.setText(f"🟢 Hosting on {v4_ep}")
         self._chat_server_btn.setText("⬛ Stop Host")
         self._chat_input.setEnabled(True)
         self._chat_send_btn.setEnabled(True)
+        ep_msg = f"{v4_ep}" + (f" or {v6_ep}" if v6_ep else "")
         self._chat_display.append(
             f"<b style='color:#3fb950'>System:</b> Chat server started. "
-            f"Others can connect to {local_ip}:{port}"
+            f"Others can connect to {ep_msg}"
         )
 
     def _on_chat_server_stopped(self) -> None:
@@ -811,12 +971,13 @@ class ConnectionsPage(QWidget):
             self._file_server.stop()
         else:
             port = self._file_recv_port.value()
-            self._file_server.configure(port=port)
+            ip_ver = self._ip_ver_value(self._file_ip_ver)
+            self._file_server.configure(port=port, ip_version=ip_ver)
             self._file_server.start()
 
     def _on_file_server_ready(self, port: int) -> None:
-        local_ip = get_local_ip()
-        self._file_recv_status.setText(f"🟢 Listening on {local_ip}:{port}")
+        ips = get_local_ips()
+        self._file_recv_status.setText(f"🟢 Listening on {format_ip_port(ips['ipv4'], port)}")
         self._file_recv_btn.setText("⬛ Stop")
         self._file_log.append(f"[{get_timestamp()}] File receiver ready on port {port}")
 
@@ -854,16 +1015,57 @@ class ConnectionsPage(QWidget):
         ip = self._file_target_ip.text().strip()
         port = self._file_target_port.value()
         path = self._file_path_input.text().strip()
+        sender_username = self._file_sender_user.text().strip() if hasattr(self, '_file_sender_user') else ""
+        ip_ver = self._ip_ver_value(self._file_ip_ver)
 
-        if not validate_ip(ip):
-            self.show_toast.emit("Invalid target IP", "error")
+        if not validate_ip_or_hostname(ip):
+            self.show_toast.emit("Invalid target IPv4, IPv6, or hostname", "error")
             return
         if not path or not os.path.isfile(path):
             self.show_toast.emit("Please select a valid file", "error")
             return
 
-        self._file_client.configure(ip, port, path)
+        # Pre-validate policy locally if policy service is available
+        if hasattr(self, '_policy_service') and self._policy_service and hasattr(self, '_member_service') and self._member_service:
+            member = self._member_service.get_member_by_username(sender_username)
+            if member:
+                file_size = os.path.getsize(path)
+                allowed, pol_err = self._policy_service.validate_file_send(member.id, file_size)
+                if not allowed:
+                    self.show_toast.emit(f"Policy restriction: {pol_err}", "warning")
+                    self._file_log.append(f"[{get_timestamp()}] ⚠️ Policy blocked file send: {pol_err}")
+                    return
+
+        self._file_client.configure(
+            ip, port, path, sender_username=sender_username, ip_version=ip_ver
+        )
+        # Wait for previous transfer thread to finish if still running
+        if self._file_client.isRunning():
+            self._file_client.wait(2000)
         self._file_client.start()
+
+    def set_chat_restricted(self, restricted: bool, reason: str = "") -> None:
+        """Update chat widget state according to moderation status."""
+        if restricted:
+            self._chat_input.setEnabled(False)
+            self._chat_send_btn.setEnabled(False)
+            self._chat_warning_label.setText(f"⚠️ Chat Restricted: {reason or 'You are muted by an administrator'}")
+            self._chat_warning_label.setVisible(True)
+        else:
+            if self._chat_server.isRunning() or self._chat_client.is_connected:
+                self._chat_input.setEnabled(True)
+                self._chat_send_btn.setEnabled(True)
+            self._chat_warning_label.setVisible(False)
+
+    def _on_chat_policy_updated(self, allow_chat: bool, message: str) -> None:
+        self.set_chat_restricted(not allow_chat, message)
+        if not allow_chat:
+            self._chat_display.append(f"<b style='color:#ff8c00'>Policy Alert:</b> {message or 'Your chat access has been restricted by an administrator.'}")
+        else:
+            self._chat_display.append("<b style='color:#00ff88'>Policy Alert:</b> Your chat access has been restored.")
+
+    def _on_server_user_restricted(self, username: str, reason: str) -> None:
+        self._chat_display.append(f"<b style='color:#ff3333'>[Moderation]:</b> Restricted {username}: {reason}")
 
     def _on_file_send_started(self, filename: str, size: int) -> None:
         self._file_send_progress.setVisible(True)

@@ -134,17 +134,515 @@ class DatabaseManager:
                 is_sent INTEGER DEFAULT 0
             );
 
+            -- ─── LAN Administrator & Access Control ──────────────
+            CREATE TABLE IF NOT EXISTS roles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS permissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                permission_key TEXT UNIQUE NOT NULL,
+                description TEXT DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS role_permissions (
+                role_id INTEGER NOT NULL,
+                permission_id INTEGER NOT NULL,
+                PRIMARY KEY (role_id, permission_id),
+                FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE CASCADE,
+                FOREIGN KEY (permission_id) REFERENCES permissions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT UNIQUE NOT NULL,
+                description TEXT DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS group_policies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER UNIQUE NOT NULL,
+                max_connections INTEGER DEFAULT 5,
+                max_concurrent_transfers INTEGER DEFAULT 2,
+                max_file_size INTEGER DEFAULT 52428800,
+                max_transfer_rate INTEGER DEFAULT 0,
+                allow_chat INTEGER DEFAULT 1,
+                allow_file_send INTEGER DEFAULT 1,
+                allow_file_receive INTEGER DEFAULT 1,
+                allow_tcp_client INTEGER DEFAULT 1,
+                allow_tcp_server INTEGER DEFAULT 0,
+                allow_udp INTEGER DEFAULT 1,
+                session_timeout INTEGER DEFAULT 3600,
+                FOREIGN KEY (group_id) REFERENCES groups(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS members (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                display_name TEXT DEFAULT '',
+                password_hash TEXT NOT NULL,
+                salt TEXT NOT NULL,
+                role_id INTEGER DEFAULT 2,
+                group_id INTEGER DEFAULT 2,
+                status TEXT DEFAULT 'OFFLINE',
+                last_ip TEXT DEFAULT '',
+                last_hostname TEXT DEFAULT '',
+                created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                last_seen TEXT,
+                FOREIGN KEY (role_id) REFERENCES roles(id),
+                FOREIGN KEY (group_id) REFERENCES groups(id)
+            );
+
+            CREATE TABLE IF NOT EXISTS member_resource_policies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                member_id INTEGER UNIQUE NOT NULL,
+                max_connections INTEGER DEFAULT 5,
+                max_concurrent_transfers INTEGER DEFAULT 2,
+                max_file_size INTEGER DEFAULT 52428800,
+                max_transfer_rate INTEGER DEFAULT 0,
+                allow_chat INTEGER DEFAULT 1,
+                allow_file_send INTEGER DEFAULT 1,
+                allow_file_receive INTEGER DEFAULT 1,
+                allow_tcp_client INTEGER DEFAULT 1,
+                allow_tcp_server INTEGER DEFAULT 0,
+                allow_udp INTEGER DEFAULT 1,
+                session_timeout INTEGER DEFAULT 3600,
+                updated_at TEXT DEFAULT (datetime('now', 'localtime')),
+                updated_by TEXT DEFAULT 'SYSTEM',
+                FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS member_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                member_id INTEGER NOT NULL,
+                block_type TEXT DEFAULT 'PERMANENT',
+                reason TEXT DEFAULT '',
+                created_by TEXT DEFAULT 'Administrator',
+                created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                expires_at TEXT,
+                active INTEGER DEFAULT 1,
+                FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                actor_name TEXT DEFAULT 'SYSTEM',
+                target_name TEXT DEFAULT '',
+                action TEXT NOT NULL,
+                old_value TEXT DEFAULT '',
+                new_value TEXT DEFAULT '',
+                reason TEXT DEFAULT '',
+                result TEXT DEFAULT 'SUCCESS',
+                created_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                member_id INTEGER NOT NULL,
+                created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS device_addresses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER NOT NULL,
+                ip_address TEXT NOT NULL,
+                ip_version INTEGER NOT NULL DEFAULT 4,
+                scope_id TEXT DEFAULT '',
+                interface_name TEXT DEFAULT '',
+                address_type TEXT DEFAULT 'private',
+                is_primary INTEGER DEFAULT 1,
+                first_seen TEXT DEFAULT (datetime('now', 'localtime')),
+                last_seen TEXT DEFAULT (datetime('now', 'localtime')),
+                UNIQUE(device_id, ip_address),
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS device_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER NOT NULL,
+                ip_address TEXT NOT NULL,
+                ip_version INTEGER NOT NULL DEFAULT 4,
+                discovery_method TEXT NOT NULL,
+                observation_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+                latency_ms REAL,
+                open_ports TEXT DEFAULT '',
+                observed_at TEXT DEFAULT (datetime('now', 'localtime')),
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS device_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                old_value TEXT DEFAULT '',
+                new_value TEXT DEFAULT '',
+                description TEXT DEFAULT '',
+                created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS network_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER,
+                device_label TEXT DEFAULT '',
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL DEFAULT 'INFO',
+                title TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                is_read INTEGER DEFAULT 0,
+                dedup_key TEXT DEFAULT '',
+                created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS oui_vendors (
+                mac_prefix TEXT PRIMARY KEY,
+                vendor_name TEXT NOT NULL,
+                updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+            );
+
             -- Indexes for performance
             CREATE INDEX IF NOT EXISTS idx_devices_status ON devices(status);
             CREATE INDEX IF NOT EXISTS idx_devices_ip ON devices(ip_address);
+            CREATE INDEX IF NOT EXISTS idx_device_addresses_device_id ON device_addresses(device_id);
+            CREATE INDEX IF NOT EXISTS idx_device_addresses_ip ON device_addresses(ip_address);
+            CREATE INDEX IF NOT EXISTS idx_device_addresses_version ON device_addresses(ip_version);
+            CREATE INDEX IF NOT EXISTS idx_device_obs_device_id ON device_observations(device_id);
+            CREATE INDEX IF NOT EXISTS idx_device_obs_time ON device_observations(observed_at);
+            CREATE INDEX IF NOT EXISTS idx_device_history_device_id ON device_history(device_id);
+            CREATE INDEX IF NOT EXISTS idx_device_history_time ON device_history(created_at);
+            CREATE INDEX IF NOT EXISTS idx_network_events_severity ON network_events(severity);
+            CREATE INDEX IF NOT EXISTS idx_network_events_read ON network_events(is_read);
+            CREATE INDEX IF NOT EXISTS idx_network_events_dedup ON network_events(dedup_key);
+            CREATE INDEX IF NOT EXISTS idx_network_events_time ON network_events(created_at);
             CREATE INDEX IF NOT EXISTS idx_connections_timestamp ON connections(timestamp);
             CREATE INDEX IF NOT EXISTS idx_logs_level ON network_logs(level);
             CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON network_logs(timestamp);
             CREATE INDEX IF NOT EXISTS idx_transfers_status ON transfers(status);
+            CREATE INDEX IF NOT EXISTS idx_members_username ON members(username);
+            CREATE INDEX IF NOT EXISTS idx_members_status ON members(status);
+            CREATE INDEX IF NOT EXISTS idx_member_blocks_member_id ON member_blocks(member_id);
+            CREATE INDEX IF NOT EXISTS idx_member_blocks_active ON member_blocks(active);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at);
+            CREATE INDEX IF NOT EXISTS idx_audit_logs_action ON audit_logs(action);
+            CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token);
+
+            -- ─── Phase 04: Resource Management & Access Control ──────────
+            CREATE TABLE IF NOT EXISTS connection_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_key TEXT UNIQUE NOT NULL,
+                user_id INTEGER,
+                username TEXT DEFAULT '',
+                device_id INTEGER,
+                connection_type TEXT NOT NULL,
+                protocol TEXT NOT NULL DEFAULT 'TCP',
+                ip_version INTEGER NOT NULL DEFAULT 4,
+                local_address TEXT DEFAULT '',
+                remote_address TEXT DEFAULT '',
+                local_port INTEGER DEFAULT 0,
+                remote_port INTEGER DEFAULT 0,
+                started_at TEXT NOT NULL,
+                last_activity TEXT NOT NULL,
+                ended_at TEXT,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                rejection_reason TEXT DEFAULT '',
+                FOREIGN KEY (user_id) REFERENCES members(id) ON DELETE SET NULL,
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS resource_policies (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                policy_name TEXT UNIQUE NOT NULL,
+                policy_type TEXT NOT NULL,
+                scope_type TEXT NOT NULL DEFAULT 'GLOBAL',
+                scope_id INTEGER,
+                configuration_json TEXT NOT NULL DEFAULT '{}',
+                is_enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_permissions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role_id INTEGER,
+                user_id INTEGER,
+                permission_key TEXT NOT NULL,
+                effect TEXT NOT NULL DEFAULT 'ALLOW',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY (role_id) REFERENCES roles(id) ON DELETE CASCADE,
+                FOREIGN KEY (user_id) REFERENCES members(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS transfer_usage_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                transfer_id INTEGER,
+                filename TEXT DEFAULT '',
+                direction TEXT NOT NULL DEFAULT 'UPLOAD',
+                declared_bytes INTEGER DEFAULT 0,
+                transferred_bytes INTEGER DEFAULT 0,
+                peak_speed_bps REAL DEFAULT 0.0,
+                avg_speed_bps REAL DEFAULT 0.0,
+                started_at TEXT NOT NULL,
+                completed_at TEXT,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                rejection_reason TEXT DEFAULT '',
+                FOREIGN KEY (user_id) REFERENCES members(id) ON DELETE SET NULL,
+                FOREIGN KEY (transfer_id) REFERENCES transfers(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS user_resource_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                period_type TEXT NOT NULL,
+                period_start TEXT NOT NULL,
+                uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                UNIQUE(user_id, period_type, period_start),
+                FOREIGN KEY (user_id) REFERENCES members(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS resource_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                event_type TEXT NOT NULL,
+                resource_type TEXT NOT NULL,
+                resource_value REAL DEFAULT 0.0,
+                threshold_value REAL DEFAULT 0.0,
+                severity TEXT NOT NULL DEFAULT 'WARNING',
+                message TEXT DEFAULT '',
+                dedup_key TEXT DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES members(id) ON DELETE SET NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_conn_sessions_status ON connection_sessions(status);
+            CREATE INDEX IF NOT EXISTS idx_conn_sessions_user ON connection_sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_conn_sessions_proto ON connection_sessions(protocol);
+            CREATE INDEX IF NOT EXISTS idx_res_policies_scope ON resource_policies(scope_type, scope_id);
+            CREATE INDEX IF NOT EXISTS idx_user_perms_role ON user_permissions(role_id, permission_key);
+            CREATE INDEX IF NOT EXISTS idx_user_perms_user ON user_permissions(user_id, permission_key);
+            CREATE INDEX IF NOT EXISTS idx_transfer_usage_user ON transfer_usage_logs(user_id, started_at);
+            CREATE INDEX IF NOT EXISTS idx_user_res_usage_key ON user_resource_usage(user_id, period_type, period_start);
+            CREATE INDEX IF NOT EXISTS idx_resource_events_dedup ON resource_events(dedup_key, created_at);
         """)
+
+        # Safe dual-stack, Phase 03, & Phase 04 schema migrations for existing databases
+        self._migrate_dual_stack(cursor)
+        self._migrate_phase3(cursor)
+        self._migrate_phase4(cursor)
+
+        # Seed default roles, permissions, groups, and admin account
+        self._seed_default_data(cursor)
 
         conn.commit()
         logger.info("Database initialized successfully at %s", self.db_path)
+
+    def _migrate_dual_stack(self, cursor: sqlite3.Cursor) -> None:
+        """Safely migrate existing tables for Dual-Stack IPv4/IPv6 support without data loss."""
+        cursor.execute("PRAGMA table_info(devices)")
+        device_cols = {row[1] for row in cursor.fetchall()}
+
+        migrations_devices = [
+            ("ip_version", "INTEGER DEFAULT 4"),
+            ("scope_id", "TEXT DEFAULT ''"),
+            ("interface_name", "TEXT DEFAULT ''"),
+            ("discovery_method", "TEXT DEFAULT ''"),
+        ]
+        for col_name, col_def in migrations_devices:
+            if col_name not in device_cols:
+                cursor.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_def}")
+
+        cursor.execute("PRAGMA table_info(connections)")
+        conn_cols = {row[1] for row in cursor.fetchall()}
+        if "ip_version" not in conn_cols:
+            cursor.execute("ALTER TABLE connections ADD COLUMN ip_version INTEGER DEFAULT 4")
+
+        # Create index on devices(ip_version) after ensuring column exists
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_devices_ip_version ON devices(ip_version)")
+
+        # Ensure existing IPv6 rows (if any) have ip_version=6
+        cursor.execute(
+            "UPDATE devices SET ip_version = 6 WHERE ip_address LIKE '%:%' AND (ip_version IS NULL OR ip_version = 4)"
+        )
+
+        # Backfill device_addresses for existing devices safely
+        cursor.execute("""
+            INSERT OR IGNORE INTO device_addresses (
+                device_id, ip_address, ip_version, scope_id, interface_name,
+                address_type, is_primary, first_seen, last_seen
+            )
+            SELECT
+                id,
+                ip_address,
+                COALESCE(ip_version, CASE WHEN ip_address LIKE '%:%' THEN 6 ELSE 4 END),
+                COALESCE(scope_id, ''),
+                COALESCE(interface_name, ''),
+                CASE
+                    WHEN ip_address LIKE 'fe80:%' OR ip_address LIKE '169.254.%' THEN 'link_local'
+                    WHEN ip_address IN ('127.0.0.1', '::1') THEN 'loopback'
+                    ELSE 'private'
+                END,
+                1,
+                COALESCE(first_discovered, datetime('now', 'localtime')),
+                COALESCE(last_seen, datetime('now', 'localtime'))
+            FROM devices
+        """)
+
+    def _migrate_phase3(self, cursor: sqlite3.Cursor) -> None:
+        """Safely migrate devices table for Phase 03 identification, classification & lifecycle."""
+        cursor.execute("PRAGMA table_info(devices)")
+        device_cols = {row[1] for row in cursor.fetchall()}
+
+        phase3_cols = [
+            ("display_name", "TEXT DEFAULT ''"),
+            ("vendor", "TEXT DEFAULT ''"),
+            ("device_type", "TEXT DEFAULT 'Unknown Device'"),
+            ("last_successful_response", "TEXT"),
+            ("last_discovery_method", "TEXT DEFAULT ''"),
+            ("missed_scans", "INTEGER DEFAULT 0"),
+        ]
+        needs_migration = any(col not in device_cols for col, _ in phase3_cols)
+        if needs_migration and Path(self.db_path).exists() and Path(self.db_path).stat().st_size > 0:
+            try:
+                import shutil
+                backup_file = f"{self.db_path}.pre_phase3.bak"
+                if not Path(backup_file).exists():
+                    shutil.copy2(self.db_path, backup_file)
+            except Exception as e:
+                logger.debug("Pre-migration backup skipped: %s", e)
+
+        for col_name, col_def in phase3_cols:
+            if col_name not in device_cols:
+                cursor.execute(f"ALTER TABLE devices ADD COLUMN {col_name} {col_def}")
+
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_devices_type ON devices(device_type)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_devices_mac ON devices(mac_address)")
+
+    def _migrate_phase4(self, cursor: sqlite3.Cursor) -> None:
+        """Safely migrate existing databases for Phase 04 resource management."""
+        import shutil
+        if self.db_path != ":memory:" and Path(self.db_path).exists():
+            cursor.execute("SELECT COUNT(*) FROM resource_policies")
+            if cursor.fetchone()[0] == 0:
+                cursor.execute("SELECT COUNT(*) FROM members")
+                if cursor.fetchone()[0] > 0:
+                    bak_path = f"{self.db_path}.pre_phase4.bak"
+                    if not Path(bak_path).exists():
+                        try:
+                            shutil.copy2(self.db_path, bak_path)
+                        except OSError as exc:
+                            logger.warning("Could not create pre-Phase 04 backup: %s", exc)
+
+    def _seed_default_data(self, cursor: sqlite3.Cursor) -> None:
+        """Seed initial roles, permissions, groups, and default accounts if not present."""
+        import hashlib
+        import secrets
+
+        # 1. Roles
+        cursor.execute("INSERT OR IGNORE INTO roles (id, name, description) VALUES (1, 'Administrator', 'Full control over LAN and members')")
+        cursor.execute("INSERT OR IGNORE INTO roles (id, name, description) VALUES (2, 'Member', 'Standard LAN participant')")
+        cursor.execute("INSERT OR IGNORE INTO roles (id, name, description) VALUES (3, 'Network Manager', 'Device discovery, connection management, diagnostics, and resource monitoring')")
+
+        # 2. Permissions (existing 1-10 + Phase 04 granular service permissions 11-21)
+        permissions = [
+            (1, 'admin.dashboard', 'Access LAN Admin Dashboard'),
+            (2, 'member.manage', 'Manage members, edit roles, and revoke access'),
+            (3, 'resource.configure', 'Configure resource allocation policies'),
+            (4, 'chat.moderate', 'Ban or unban chat, mute members'),
+            (5, 'member.block', 'Block or unblock members from application services'),
+            (6, 'audit.view', 'View administrator audit logs'),
+            (7, 'chat.use', 'Participate in LAN chat'),
+            (8, 'file.transfer', 'Send and receive files'),
+            (9, 'tcp.use', 'Use TCP client services'),
+            (10, 'udp.use', 'Use UDP messaging services'),
+            (11, 'network.tcp.use', 'Use TCP client/server communication'),
+            (12, 'network.udp.use', 'Use UDP communication'),
+            (13, 'network.chat.use', 'Participate in LAN Chat'),
+            (14, 'file.upload', 'Upload / send files'),
+            (15, 'file.download', 'Download / receive files'),
+            (16, 'device.discovery', 'Run LAN device discovery'),
+            (17, 'network.diagnostics', 'Run ping, DNS, and port diagnostics'),
+            (18, 'connection.manage', 'View and disconnect active connections'),
+            (19, 'resource.view', 'View resource usage and monitoring'),
+            (20, 'device.manage', 'Edit/classify/block devices'),
+            (21, 'admin.resource.manage', 'Manage resource policies, quotas, and permissions'),
+        ]
+        cursor.executemany("INSERT OR IGNORE INTO permissions (id, permission_key, description) VALUES (?, ?, ?)", permissions)
+
+        # 3. Role Permissions
+        # Admin gets all (1 to 21)
+        admin_perms = [(1, p_id) for p_id in range(1, 22)]
+        cursor.executemany("INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)", admin_perms)
+        # Member gets standard LAN permissions (7 to 10 + 11 to 17)
+        member_perms = [(2, p_id) for p_id in (7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)]
+        cursor.executemany("INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)", member_perms)
+        # Network Manager gets discovery, diagnostics, connection management, resource monitoring, device management
+        netmgr_perms = [(3, p_id) for p_id in (11, 12, 16, 17, 18, 19, 20)]
+        cursor.executemany("INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)", netmgr_perms)
+
+        # 4. Groups & Group Policies
+        groups = [
+            (1, 'Administrators', 'System and network administrators'),
+            (2, 'Members', 'Standard trusted LAN users'),
+            (3, 'Guests', 'Guest network users with restricted file sharing'),
+            (4, 'Restricted', 'Restricted users with muted chat and no file transfer'),
+        ]
+        cursor.executemany("INSERT OR IGNORE INTO groups (id, name, description) VALUES (?, ?, ?)", groups)
+
+        group_policies = [
+            # group_id, max_conns, max_transfers, max_file_size, max_rate, allow_chat, allow_send, allow_recv, allow_tcp, allow_tcp_srv, allow_udp, timeout
+            (1, 20, 10, 1073741824, 0, 1, 1, 1, 1, 1, 1, 86400), # Administrators: 1GB file, 20 conns
+            (2, 5, 2, 52428800, 0, 1, 1, 1, 1, 0, 1, 3600),     # Members: 50MB file, 5 conns
+            (3, 2, 1, 10485760, 0, 1, 0, 1, 1, 0, 1, 1800),     # Guests: 10MB file, receive only
+            (4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 600),             # Restricted: no chat, no files
+        ]
+        cursor.executemany("""
+            INSERT OR IGNORE INTO group_policies
+            (group_id, max_connections, max_concurrent_transfers, max_file_size, max_transfer_rate,
+             allow_chat, allow_file_send, allow_file_receive, allow_tcp_client, allow_tcp_server, allow_udp, session_timeout)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, group_policies)
+
+        # 5. Default Accounts (admin / admin123 and user1 / user123)
+        cursor.execute("SELECT COUNT(*) as cnt FROM members WHERE username = 'admin'")
+        if cursor.fetchone()[0] == 0:
+            salt_admin = secrets.token_hex(16)
+            hash_admin = hashlib.pbkdf2_hmac('sha256', b'admin123', salt_admin.encode('utf-8'), 100000).hex()
+            cursor.execute("""
+                INSERT INTO members (id, username, display_name, password_hash, salt, role_id, group_id, status)
+                VALUES (1, 'admin', 'Administrator', ?, ?, 1, 1, 'OFFLINE')
+            """, (hash_admin, salt_admin))
+            # Seed admin policy
+            cursor.execute("""
+                INSERT OR IGNORE INTO member_resource_policies
+                (member_id, max_connections, max_concurrent_transfers, max_file_size, max_transfer_rate,
+                 allow_chat, allow_file_send, allow_file_receive, allow_tcp_client, allow_tcp_server, allow_udp, session_timeout, updated_by)
+                VALUES (1, 20, 10, 1073741824, 0, 1, 1, 1, 1, 1, 1, 86400, 'SYSTEM')
+            """)
+
+        cursor.execute("SELECT COUNT(*) as cnt FROM members WHERE username = 'user1'")
+        if cursor.fetchone()[0] == 0:
+            salt_user = secrets.token_hex(16)
+            hash_user = hashlib.pbkdf2_hmac('sha256', b'user123', salt_user.encode('utf-8'), 100000).hex()
+            cursor.execute("""
+                INSERT INTO members (id, username, display_name, password_hash, salt, role_id, group_id, status)
+                VALUES (2, 'user1', 'LAN User 1', ?, ?, 2, 2, 'OFFLINE')
+            """, (hash_user, salt_user))
+            # Seed user policy
+            cursor.execute("""
+                INSERT OR IGNORE INTO member_resource_policies
+                (member_id, max_connections, max_concurrent_transfers, max_file_size, max_transfer_rate,
+                 allow_chat, allow_file_send, allow_file_receive, allow_tcp_client, allow_tcp_server, allow_udp, session_timeout, updated_by)
+                VALUES (2, 5, 2, 52428800, 0, 1, 1, 1, 1, 0, 1, 3600, 'SYSTEM')
+            """)
+
 
     def execute(self, query: str, params: tuple = ()) -> sqlite3.Cursor:
         """Execute a query with parameters.

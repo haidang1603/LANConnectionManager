@@ -35,6 +35,36 @@ class AppConfig:
     scan_thread_count: int = 50
     scan_interval: int = 300  # seconds
 
+    # Phase 03: Advanced Discovery & Monitoring defaults
+    discovery_interval: int = 300  # seconds
+    probe_timeout: float = 1.0
+    max_concurrent_probes: int = 50
+    device_stale_threshold: int = 3  # consecutive missed scans before STALE/UNREACHABLE
+    event_dedup_window: int = 300  # seconds
+    default_tcp_probe_ports: tuple = (22, 53, 80, 443, 445, 3389)
+
+    # Phase 04: Resource Management & Access Control defaults
+    max_global_connections: int = 100
+    max_global_tcp_connections: int = 60
+    max_global_udp_sessions: int = 30
+    max_global_file_transfers: int = 10
+    max_global_chat_sessions: int = 30
+    default_user_max_connections: int = 5
+    default_user_max_tcp_connections: int = 4
+    default_user_max_transfers: int = 2
+    default_user_max_service_sessions: int = 5
+    default_max_upload_size: int = 50 * 1024 * 1024  # 50 MiB
+    default_max_download_size: int = 100 * 1024 * 1024  # 100 MiB
+    default_global_transfer_rate_bps: int = 0  # 0 = unlimited (decimal B/s)
+    default_user_transfer_rate_bps: int = 0  # 0 = unlimited (decimal B/s)
+    default_daily_quota_bytes: int = 500 * 1000 * 1000  # 500 MB decimal
+    default_weekly_quota_bytes: int = 2 * 1000 * 1000 * 1000  # 2 GB decimal
+    default_monthly_quota_bytes: int = 10 * 1000 * 1000 * 1000  # 10 GB decimal
+    default_session_timeout_seconds: int = 3600
+    resource_alert_connection_pct: float = 80.0
+    resource_alert_quota_pct: float = 85.0
+    resource_alert_dedup_window: int = 300  # seconds
+
     # Socket
     socket_buffer_size: int = 4096
     file_chunk_size: int = 8192

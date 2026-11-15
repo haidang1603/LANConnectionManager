@@ -5,8 +5,7 @@ from typing import Optional, Dict, List
 from collections import deque
 
 import psutil
-from PySide6.QtCore import QThread, Signal
-
+from PySide6.QtCore import QThread, Signal 
 from database.models import TrafficStats
 
 logger = logging.getLogger(__name__)
@@ -29,6 +28,7 @@ class TrafficMonitor(QThread):
         self._paused: bool = False
         self._interval: float = 1.0
         self._interface: Optional[str] = None
+        self._prev_interface: Optional[str] = None  # Track interface changes
         self._history: deque = deque(maxlen=120)  # 2 minutes of data
 
     def configure(self, interval: float = 1.0,
@@ -58,6 +58,23 @@ class TrafficMonitor(QThread):
     def history(self) -> List[TrafficStats]:
         return list(self._history)
 
+    def get_current_stats(self) -> Optional[TrafficStats]:
+        """Return the most recent TrafficStats or current snapshot."""
+        if self._history:
+            return self._history[-1]
+        try:
+            counters = psutil.net_io_counters()
+            return TrafficStats(
+                bytes_sent=counters.bytes_sent,
+                bytes_recv=counters.bytes_recv,
+                packets_sent=counters.packets_sent,
+                packets_recv=counters.packets_recv,
+                download_speed=0.0,
+                upload_speed=0.0
+            )
+        except Exception:
+            return None
+
     def pause(self) -> None:
         """Pause monitoring."""
         self._paused = True
@@ -74,6 +91,14 @@ class TrafficMonitor(QThread):
         """Stop the monitor."""
         self._running = False
 
+    def _interruptible_sleep(self, seconds: float) -> None:
+        """Sleep in small increments so the thread can exit quickly."""
+        elapsed = 0.0
+        step = 0.1
+        while elapsed < seconds and self._running:
+            time.sleep(step)
+            elapsed += step
+
     def run(self) -> None:
         """Main monitoring loop."""
         self._running = True
@@ -86,10 +111,16 @@ class TrafficMonitor(QThread):
         try:
             while self._running:
                 if self._paused:
-                    time.sleep(self._interval)
+                    self._interruptible_sleep(self._interval)
                     continue
 
                 try:
+                    # Detect interface change and reset baseline
+                    if self._interface != self._prev_interface:
+                        prev_counters = None
+                        prev_time = None
+                        self._prev_interface = self._interface
+
                     # Get current counters
                     if self._interface:
                         counters_dict = psutil.net_io_counters(pernic=True)
@@ -105,17 +136,21 @@ class TrafficMonitor(QThread):
                     if prev_counters and prev_time:
                         dt = current_time - prev_time
                         if dt > 0:
+                            # Guard against negative speed from counter
+                            # resets (OS restart, driver reload, etc.)
+                            dl_delta = counters.bytes_recv - prev_counters.bytes_recv
+                            ul_delta = counters.bytes_sent - prev_counters.bytes_sent
+
+                            download_speed = max(0.0, dl_delta / dt)
+                            upload_speed = max(0.0, ul_delta / dt)
+
                             stats = TrafficStats(
                                 bytes_sent=counters.bytes_sent,
                                 bytes_recv=counters.bytes_recv,
                                 packets_sent=counters.packets_sent,
                                 packets_recv=counters.packets_recv,
-                                download_speed=(
-                                    counters.bytes_recv - prev_counters.bytes_recv
-                                ) / dt,
-                                upload_speed=(
-                                    counters.bytes_sent - prev_counters.bytes_sent
-                                ) / dt,
+                                download_speed=download_speed,
+                                upload_speed=upload_speed,
                                 timestamp=current_time,
                             )
                             self._history.append(stats)
@@ -128,7 +163,7 @@ class TrafficMonitor(QThread):
                     self.monitor_error.emit(f"Monitor error: {str(e)}")
                     logger.error("Traffic monitor error: %s", e)
 
-                time.sleep(self._interval)
+                self._interruptible_sleep(self._interval)
 
         finally:
             self._running = False
@@ -146,3 +181,4 @@ class TrafficMonitor(QThread):
             return [name for name, s in stats.items() if s.isup]
         except Exception:
             return []
+

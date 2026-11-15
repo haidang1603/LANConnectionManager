@@ -11,17 +11,32 @@ A comprehensive desktop application for managing and monitoring Local Area Netwo
 ## 📋 Features
 
 ### 🏠 Dashboard
-- Network overview (interface, IPv4, subnet, gateway, CIDR)
-- Real-time statistics (devices, connections, traffic speed)
+- Network overview (interface, Dual-Stack status, IPv4, IPv6, subnet, gateway, CIDR)
+- Real-time statistics (IPv4/IPv6 devices, connections, traffic speed)
 - Auto-refresh every 5 seconds
 
-### 💻 Device Scanner
-- Scan entire LAN subnet automatically
-- Custom subnet (CIDR) or IP range scanning
-- Concurrent ping with configurable thread count
-- Hostname resolution and MAC address detection
-- Progress bar with cancel support
-- Search and filter devices
+### 💻 Device Scanner & Identification (Phase 03)
+- Multi-method Dual-Stack discovery combining ICMP/ICMPv6 (with retries & packet loss), IPv4 ARP cache, IPv6 NDP Neighbor Cache, and configurable TCP port probing (`22, 53, 80, 443, 445, 3389`)
+- Offline MAC OUI vendor lookup (with admin-updatable `oui_vendors` table and randomized/LAA MAC detection)
+- Evidence-based device classification (`Computer`, `Server`, `Router`, `Switch`, `Printer`, `Mobile Device`, `IoT Device`, `Unknown Device`)
+- Device Details modal (`ui/dialogs/device_details_dialog.py`) with Overview, Network Addresses, Discovery Information, History, and Events tabs
+- Stale-threshold tracking (`STALE` before `OFFLINE` on missed probes) and deduplicated device history
+
+### 🕸 Network Topology & 🔔 Alert Center (Phase 03)
+- Interactive PySide6 `QGraphicsView` Network Topology (`ui/topology_page.py`) with zoom, pan, fit-to-view, IPv4/IPv6 & Device Type filters, and grounded relationship mapping (`Local Interface`, `Default Gateway`, `Same Subnet`, `Observed Neighbor`, `Known Connection`, `Unknown Relationship`)
+- Alert Center (`ui/alerts_page.py`) with severity (`INFO`, `WARNING`, `CRITICAL`), event type, unread filters, search, and deduplicated network change events
+
+### 🔐 Advanced Resource Management & Access Control (Phase 04)
+- Thread-safe global & per-user connection limits (`ConnectionLimitService`, `connection_sessions`) with atomic reservation and stale session cleanup
+- File transfer size limits, Token-Bucket bandwidth rate limiting (decimal `B/s`, `KB/s`, `MB/s`), persistent daily/weekly/monthly quotas (`TransferQuotaService`), and path traversal protection
+- Granular service RBAC (`PermissionService`: `network.tcp.use`, `network.udp.use`, `file.upload`, `file.download`, `admin.resource.manage`, etc.) with explicit `ALLOW`/`DENY` overrides and deny-by-default
+- Unified resource policy engine (`ResourcePolicyService`), real-time usage aggregation & historical reports (`ResourceUsageService`), threshold alerts (`ResourceAlertService`), and the **Resource & Access Control** tab in LAN Admin (`ui/resource_admin_panel.py`)
+
+### 🧰 Dual-Stack Network Utilities
+- ICMP/ICMPv6 Ping with latency (min/avg/max) and packet loss
+- DNS A & AAAA record lookup
+- TCP Port Checker (IPv4 & IPv6: OPEN / CLOSED / FILTERED)
+- Local network interface inventory (IPv4, IPv6, link-local, gateways) & Dual-Stack Diagnostics
 
 ### 🔗 Connection Manager
 - View all active TCP/UDP connections (via `psutil`)
@@ -74,11 +89,20 @@ A comprehensive desktop application for managing and monitoring Local Area Netwo
 - Logging: log level configuration
 - Database: path display, backup
 
-### 🎨 UI/UX
-- Modern dark and light themes (GitHub-inspired)
-- Sidebar navigation
-- Toast notifications
-- Responsive layout
+### 🛡️ LAN Administrator & Access Control (NEW)
+- **LAN Admin Dashboard**: Real-time KPI metrics (registered members, online/offline counts, active blocks, chat restricted count, active TCP sockets, LAN throughput, recent audit feed).
+- **Member Identity & RBAC**: Secure PBKDF2-HMAC-SHA256 authentication, session management, role assignment (`Administrator`, `Member`), and access revocation.
+- **Hierarchical Resource Policies**: Connection quotas, file size/bandwidth caps, protocol toggles (Chat, File Send, File Receive, TCP Client, UDP). Priority order: User Override → Group Policy → System Default.
+- **Chat Moderation**: Real-time mute/ban, dynamic client policy notification, server-side message blocking (socket-level enforcement), and sliding window rate limiting.
+- **Application-Level Blocking**: Temporary blocks (auto-expiring) and permanent blocks (persisted in SQLite across restarts); immediate server-side rejection for unauthorized authentication, chat, and file transfers.
+- **Group Management**: Default groups (`Administrators`, `Members`, `Guests`, `Restricted Users`) with preconfigured baseline policies.
+- **Security Audit Logs**: Tamper-resistant tracking of all administrative events, role alterations, policy overrides, and violation attempts with search and export capabilities.
+
+### 🎨 Modern UI/UX Redesign & Bilingual Support (Phase 05)
+- **Design System & Theme Manager**: Centralized tokens (`ui/themes/tokens.py`), inline vector SVG icon engine (`ui/themes/icons.py`), and `ThemeManager` (`ui/themes/theme_manager.py`) supporting instant **Light / Dark** theme hot-reload with `QSettings` persistence.
+- **Reusable Component Library**: `ui/components.py` provides `AppSidebar` (smooth `QPropertyAnimation` collapse/expand), `StatCard`, `StatusBadge`, `SearchBar`, `FilterBar`, `ModernButton`, `ModernLineEdit`, `ModernComboBox`, `ModernTable`, `ProgressCard`, `EmptyState`, `LoadingState`, `ErrorState`, `ConfirmationDialog`, and `NotificationToast`.
+- **Global Header**: Category breadcrumbs, live LAN telemetry pill, quick scan & refresh actions, unread alerts shortcut, Light/Dark theme toggle, **`EN / VI` language switcher**, and active user role pill.
+- **Bilingual UI (English / Tiếng Việt)**: Live language switching via `app/i18n.py` (`LanguageManager`) from both the Header (`EN` / `VI`) and Settings page without restarting.
 
 ---
 
@@ -109,9 +133,10 @@ LANConnectionManager/
 ├── README.md
 ├── .gitignore
 │
-├── app/                     # Configuration
+├── app/                     # Configuration & i18n
 │   ├── config.py            # App settings & defaults
-│   └── constants.py         # Enums, themes, UI constants
+│   ├── constants.py         # Enums, themes, UI constants
+│   └── i18n.py              # Bilingual English / Vietnamese LanguageManager
 │
 ├── network/                 # Network layer
 │   ├── scanner.py           # LAN scanner (QThread + ThreadPoolExecutor)
@@ -256,51 +281,111 @@ netsh advfirewall firewall add rule name="Python LAN" dir=in action=allow progra
 
 ---
 
+---
+
+## 🔐 Default Credentials & RBAC
+
+When launched for the first time, the database seeds default roles, groups, and standard accounts:
+
+| Username | Password | Role | Group | Description |
+|----------|----------|------|-------|-------------|
+| `admin` | `admin123` | **Administrator** | Administrators | Full administrative privileges, policy configuration, moderation, audit viewer. |
+| `user1` | `user123` | **Member** | Members | Standard LAN user, chat & file transfer permitted within group quotas. |
+
+---
+
 ## 🧪 LAN Testing Guide
 
-### Testing Between Two Computers
+### Scenario 1: Basic LAN Connectivity Between Two Machines
 
-#### Machine A (Server) — IP: 192.168.1.10
+#### Machine A (Host/Admin) — IP: `192.168.1.10`
+1. Start application: `python main.py`
+2. Navigate to **Connections → TCP Server** tab
+3. Set Port to `5000` and click **Start Server** (`🟢 Running on port 5000`)
 
-1. Start the application: `python main.py`
-2. Go to **Connections → TCP Server** tab
-3. Set Port to `5000`
-4. Click **Start Server**
-5. Status should show: `🟢 Running on port 5000`
+#### Machine B (Client/Member) — IP: `192.168.1.11`
+1. Start application: `python main.py`
+2. Navigate to **Connections → TCP Client** tab
+3. Enter Server IP: `192.168.1.10`, Port: `5000`, click **Connect**
+4. Send a test message; confirm it arrives in Machine A's server log.
 
-#### Machine B (Client) — IP: 192.168.1.11
+---
 
-1. Start the application: `python main.py`
-2. Go to **Connections → TCP Client** tab
-3. Enter Server IP: `192.168.1.10`
-4. Set Port: `5000`
-5. Click **Connect**
-6. Send a message — it should appear on Machine A's server log
+### Scenario 2: Chat Moderation & Real-Time Muting
 
-#### Testing Chat
+#### Step 1: Establish Chat
+1. **Machine A (Admin)**: Go to **Connections → Chat** tab. Enter username `admin`, click **Host Chat** (port 5002).
+2. **Machine B (Member)**: Go to **Connections → Chat** tab. Enter username `user1`, IP `192.168.1.10`, click **Join Chat**.
+3. Send messages back and forth to confirm communication works normally.
 
-1. Machine A: Go to **Chat** tab → Enter username → Click **Host Chat**
-2. Machine B: Go to **Chat** tab → Enter username → Enter Machine A's IP → Click **Join Chat**
-3. Both machines can now exchange messages
+#### Step 2: Administrator Bans Chat
+1. **Machine A**: Open **🛡️ LAN Admin → Members** tab.
+2. Locate `user1` in the table, click **Chat Action → 🔇 Ban Chat**.
+3. **Machine B**: Instantly receives policy notice:
+   - Warning banner: *"🔇 Your chat privileges have been revoked by the LAN administrator."*
+   - Chat input box and **Send** button are visually disabled.
+   - Machine B tries to send via raw socket: the server drops the message and returns `ERROR:MUTED:You are muted by the administrator`.
 
-#### Testing File Transfer
+#### Step 3: Administrator Unbans Chat
+1. **Machine A**: Click **🔊 Unban Chat** for `user1`.
+2. **Machine B**: Warning banner vanishes, chat input re-enables, and messages can flow again.
 
-1. Machine A: Go to **File Transfer** tab → Click **Start Receiving** (port 5003)
-2. Machine B: Enter Machine A's IP → Browse file → Click **Send**
-3. File will be saved to Machine A's Downloads folder
+---
 
-#### Testing UDP
+### Scenario 3: File Transfer Quota Enforcement
 
-1. Machine A: Start UDP listener on port 5001
-2. Machine B: Enter Machine A's IP, port 5001, type message → Send
-3. Message appears in Machine A's UDP log
+#### Step 1: Set File Size Limit
+1. **Machine A (Admin)**: Open **🛡️ LAN Admin → Resource Allocation** tab.
+2. Select member `user1` and click **Edit Policy**.
+3. Check **Override Default Policy**, set **Max File Size** to `1` MB (or uncheck **Allow File Send**), and click **Save Policy**.
+4. Go to **Connections → File Transfer** tab and click **Start Receiving** (port 5003).
 
-#### Testing LAN Scanner
+#### Step 2: Attempt Exceeding Quota
+1. **Machine B (Member)**: Go to **Connections → File Transfer** tab.
+2. Set **Sender Username**: `user1`.
+3. Target IP: `192.168.1.10`, port `5003`.
+4. Browse a file larger than 1 MB (e.g., 5 MB video or archive) and click **Send File**.
+5. **Machine B** displays error: *"Transfer failed: REJECTED: File size (5.00MB) exceeds allowed limit (1.00MB)"*.
+6. Server-side log records quota violation without receiving or storing unauthorized data chunks.
 
-1. Go to **Devices** page
-2. Select **Auto-detect Subnet**
-3. Click **Scan Network**
-4. Online devices will appear in the table
+---
+
+### Scenario 4: Member Blocking (Temporary & Permanent)
+
+#### Step 1: Temporary Block
+1. **Machine A**: Open **🛡️ LAN Admin → Members** tab, select `user1`, click **🚫 Block**.
+2. Select **Temporary Block**, Duration: `5` minutes, Reason: `Testing temporary block`.
+3. Confirm block. `user1` status changes to `BLOCKED`.
+4. Active chat connection for `user1` is kicked immediately with message *"You have been blocked by administrator"*.
+5. If `user1` attempts to rejoin Chat or File Transfer, connection is refused immediately.
+6. The block automatically expires after 5 minutes, restoring member access without manual intervention.
+
+#### Step 2: Permanent Block & Server Restart Verification
+1. **Machine A**: Select `user1`, click **🚫 Block**, select **Permanent Block**, Reason: `Policy violation test`.
+2. Restart Machine A's application: close and rerun `python main.py`.
+3. Open **🛡️ LAN Admin → Members**: `user1` remains in `BLOCKED` status (persisted in SQLite database `data/lan_manager.db`).
+4. Machine B is still rejected when trying to authenticate or connect.
+5. **Machine A**: Click **✅ Unblock** to restore access.
+
+---
+
+### Scenario 5: Audit Log Verification
+1. Open **🛡️ LAN Admin → Audit Logs** tab.
+2. Review the chronological trail of all administrative actions:
+   - `BLOCK_MEMBER` with duration and reason.
+   - `UNBLOCK_MEMBER`.
+   - `BAN_CHAT` / `UNBAN_CHAT`.
+   - `UPDATE_POLICY` with prior and new values.
+3. Test search filter (by actor, target username, or action type) and export logs to `.txt` or `.csv`.
+
+---
+
+## 🔒 Security Scope & Architectural Boundaries
+
+> [!IMPORTANT]
+> **Application-Level vs OS Firewall Boundary:**
+> This system administers connections **strictly within the scope of the LAN Connection Manager application** (application-level access control, authenticated sessions, rate limiting, and server-side socket protocol filtering).
+> It does **not** modify operating system firewall rules, alter router routing tables, or claim to intercept external network traffic outside the application's bound listening ports.
 
 ---
 
@@ -332,3 +417,4 @@ netsh advfirewall firewall add rule name="Python LAN" dir=in action=allow progra
 ## 📄 License
 
 This project is for educational purposes (Networking Programming course).
+

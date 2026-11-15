@@ -1,4 +1,4 @@
-"""Network monitor page with real-time traffic charts."""
+"""Network monitor page with real-time traffic charts and telemetry."""
 import logging
 from collections import deque
 
@@ -7,10 +7,15 @@ from PySide6.QtWidgets import (
     QPushButton, QComboBox, QGridLayout, QScrollArea
 )
 from PySide6.QtCore import Qt, QTimer, QRectF, Signal
-from PySide6.QtGui import QPainter, QPen, QColor, QLinearGradient, QPainterPath
+from PySide6.QtGui import QPainter, QPen, QColor, QLinearGradient, QPainterPath, QFont, QBrush
 
 from network.traffic_monitor import TrafficMonitor
 from utils.helpers import format_bytes, format_speed
+from ui.components import (
+    StatCard, SectionHeader,
+    COLOR_ONLINE, COLOR_CYAN, COLOR_WARNING, COLOR_PURPLE, COLOR_ACCENT
+)
+from ui.themes import get_theme_manager
 
 logger = logging.getLogger(__name__)
 
@@ -18,14 +23,15 @@ logger = logging.getLogger(__name__)
 class TrafficChart(QWidget):
     """Custom widget that draws a real-time line chart using QPainter."""
 
-    def __init__(self, title: str = "Chart", color: str = "#58a6ff",
-                 parent=None):
+    def __init__(self, title: str = "Chart", color: str = "#0ea5e9", parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(180)
+        self.setMinimumHeight(220)
         self._title = title
         self._color = QColor(color)
         self._data: deque = deque(maxlen=60)
         self._max_value = 1.0
+        self._theme_mgr = get_theme_manager()
+        self._theme_mgr.theme_changed.connect(lambda _t: self.update())
 
     def add_point(self, value: float) -> None:
         """Add a data point and refresh."""
@@ -40,54 +46,70 @@ class TrafficChart(QWidget):
         self.update()
 
     def paintEvent(self, event) -> None:
-        """Draw the chart."""
+        """Draw the chart with professional grid and smooth line."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
         w = self.width()
         h = self.height()
-        padding = 10
-        chart_x = padding
-        chart_y = padding + 20
-        chart_w = w - padding * 2
-        chart_h = h - padding * 2 - 25
+        padding = 16
+        chart_x = padding + 68  # space for y-axis labels
+        chart_y = padding + 30
+        chart_w = w - chart_x - padding
+        chart_h = h - padding * 2 - 32
 
-        # Background
+        t = self._theme_mgr.tokens
+
+        # Card Background
+        painter.setPen(QPen(QColor(t.border), 1))
+        painter.setBrush(QColor(t.surface))
+        painter.drawRoundedRect(0, 0, w, h, 10, 10)
+
+        # Plot background area
         painter.setPen(Qt.NoPen)
-        bg_color = QColor("#161b22")
-        painter.setBrush(bg_color)
-        painter.drawRoundedRect(0, 0, w, h, 8, 8)
+        painter.setBrush(QColor(t.background))
+        painter.drawRect(int(chart_x), int(chart_y), int(chart_w), int(chart_h))
 
-        # Title
-        painter.setPen(QColor("#8b949e"))
-        painter.drawText(chart_x, chart_y - 6, self._title)
+        # Chart Title
+        painter.setPen(QColor(t.text_secondary))
+        painter.setFont(QFont("Segoe UI", 10, QFont.Bold))
+        painter.drawText(int(chart_x), int(chart_y) - 10, self._title.upper())
 
-        # Current value
+        # Peak metric badge
         if self._data:
-            current = format_speed(self._data[-1])
+            peak = format_speed(self._max_value)
             painter.setPen(self._color)
+            painter.setFont(QFont("Consolas", 10, QFont.Bold))
             painter.drawText(
-                QRectF(chart_x, chart_y - 6, chart_w, 16),
-                Qt.AlignRight, current
+                QRectF(chart_x, chart_y - 28, chart_w, 20),
+                Qt.AlignRight | Qt.AlignVCenter, f"PEAK: {peak}"
             )
 
         if len(self._data) < 2:
-            painter.setPen(QColor("#30363d"))
+            painter.setPen(QColor(t.text_muted))
+            painter.setFont(QFont("Segoe UI", 11))
             painter.drawText(
                 QRectF(chart_x, chart_y, chart_w, chart_h),
-                Qt.AlignCenter, "Waiting for data..."
+                Qt.AlignCenter, "Sampling network packets..."
             )
             painter.end()
             return
 
-        # Grid lines
-        painter.setPen(QPen(QColor("#21262d"), 1))
+        # Grid lines (horizontal)
+        grid_pen = QPen(QColor(t.chart_grid), 1, Qt.DashLine)
+        painter.setPen(grid_pen)
         for i in range(5):
             y = chart_y + (chart_h * i / 4)
-            painter.drawLine(int(chart_x), int(y),
-                             int(chart_x + chart_w), int(y))
+            painter.drawLine(int(chart_x), int(y), int(chart_x + chart_w), int(y))
 
-        # Draw data line
+        # Vertical grid lines
+        grid_pen_v = QPen(QColor(t.border_subtle), 1, Qt.DotLine)
+        painter.setPen(grid_pen_v)
+        for i in range(1, 6):
+            x = chart_x + (chart_w * i / 6)
+            painter.drawLine(int(x), int(chart_y), int(x), int(chart_y + chart_h))
+
+        # Calculate data points
         data_list = list(self._data)
         points = []
         step_x = chart_w / max(len(data_list) - 1, 1)
@@ -97,7 +119,7 @@ class TrafficChart(QWidget):
             y = chart_y + chart_h - (val / self._max_value * chart_h)
             points.append((x, y))
 
-        # Fill gradient under the line
+        # Area gradient fill
         if points:
             path = QPainterPath()
             path.moveTo(points[0][0], chart_y + chart_h)
@@ -110,34 +132,43 @@ class TrafficChart(QWidget):
             fill_color = QColor(self._color)
             fill_color.setAlpha(50)
             gradient.setColorAt(0, fill_color)
-            fill_color.setAlpha(5)
+            fill_color.setAlpha(2)
             gradient.setColorAt(1, fill_color)
             painter.setBrush(gradient)
             painter.setPen(Qt.NoPen)
             painter.drawPath(path)
 
-        # Draw line
-        pen = QPen(self._color, 2)
-        painter.setPen(pen)
+        # Draw main curve
+        line_pen = QPen(self._color, 2)
+        painter.setPen(line_pen)
         for i in range(len(points) - 1):
             painter.drawLine(
                 int(points[i][0]), int(points[i][1]),
                 int(points[i + 1][0]), int(points[i + 1][1])
             )
 
-        # Draw points
-        painter.setBrush(self._color)
-        for x, y in points[-5:]:  # Only last 5 dots
-            painter.drawEllipse(int(x) - 3, int(y) - 3, 6, 6)
+        # Pulse indicator at current position
+        if points:
+            lx, ly = points[-1]
+            outer = QColor(self._color)
+            outer.setAlpha(60)
+            painter.setBrush(QBrush(outer))
+            painter.setPen(Qt.NoPen)
+            painter.drawEllipse(int(lx) - 7, int(ly) - 7, 14, 14)
+
+            painter.setBrush(QBrush(self._color))
+            painter.drawEllipse(int(lx) - 3, int(ly) - 3, 6, 6)
 
         # Y-axis labels
-        painter.setPen(QColor("#484f58"))
+        painter.setPen(QColor("#64748b"))
+        painter.setFont(QFont("Consolas", 8))
         for i in range(5):
             y = chart_y + (chart_h * i / 4)
             val = self._max_value * (1 - i / 4)
             painter.drawText(
-                QRectF(chart_x, y - 8, chart_w, 16),
-                Qt.AlignRight, format_speed(val)
+                int(chart_x) - 66, int(y) - 8, 60, 16,
+                Qt.AlignRight | Qt.AlignVCenter,
+                format_speed(val)
             )
 
         painter.end()
@@ -162,88 +193,108 @@ class MonitorPage(QWidget):
 
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(24, 0, 24, 24)
-        layout.setSpacing(16)
+        layout.setContentsMargins(24, 20, 24, 24)
+        layout.setSpacing(20)
 
         # Header
-        title = QLabel("Network Monitor")
-        title.setObjectName("page_title")
-        layout.addWidget(title)
+        header = SectionHeader(
+            "Bandwidth & Throughput Telemetry",
+            "Continuous real-time capture of interface ingress/egress velocities and packet counters"
+        )
+        layout.addWidget(header)
 
-        subtitle = QLabel("Real-time network traffic monitoring")
-        subtitle.setObjectName("page_subtitle")
-        layout.addWidget(subtitle)
+        # Controls Bar
+        controls_frame = QFrame()
+        controls_frame.setObjectName("card")
+        controls_frame.setStyleSheet(
+            "QFrame#card { background-color: #111827; border: 1px solid #1f293d; border-radius: 8px; }"
+        )
+        c_layout = QHBoxLayout(controls_frame)
+        c_layout.setContentsMargins(18, 12, 18, 12)
+        c_layout.setSpacing(12)
 
-        # Controls
-        controls = QHBoxLayout()
+        lbl = QLabel("Monitoring Target:")
+        lbl.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 700;")
+        c_layout.addWidget(lbl)
 
-        controls.addWidget(QLabel("Interface:"))
         self._iface_combo = QComboBox()
         self._iface_combo.addItem("All Interfaces")
         for iface in TrafficMonitor.get_available_interfaces():
             self._iface_combo.addItem(iface)
         self._iface_combo.currentIndexChanged.connect(self._on_interface_changed)
-        controls.addWidget(self._iface_combo)
+        c_layout.addWidget(self._iface_combo)
 
-        controls.addStretch()
+        c_layout.addStretch()
 
-        self._pause_btn = QPushButton("⏸️ Pause")
+        self._pause_btn = QPushButton("⏸  Pause Stream")
         self._pause_btn.setObjectName("secondary_button")
+        self._pause_btn.setCursor(Qt.PointingHandCursor)
+        self._pause_btn.setStyleSheet(
+            "QPushButton#secondary_button { background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 6px 14px; border-radius: 6px; font-weight: 600; font-size: 12px; }"
+            "QPushButton#secondary_button:hover { background-color: #334155; color: #f1f5f9; }"
+        )
         self._pause_btn.clicked.connect(self._toggle_pause)
-        controls.addWidget(self._pause_btn)
+        c_layout.addWidget(self._pause_btn)
 
-        clear_btn = QPushButton("🗑️ Clear")
+        clear_btn = QPushButton("↻ Reset History")
         clear_btn.setObjectName("secondary_button")
+        clear_btn.setCursor(Qt.PointingHandCursor)
+        clear_btn.setStyleSheet(
+            "QPushButton#secondary_button { background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 6px 14px; border-radius: 6px; font-weight: 600; font-size: 12px; }"
+            "QPushButton#secondary_button:hover { background-color: #334155; color: #f1f5f9; }"
+        )
         clear_btn.clicked.connect(self._clear_data)
-        controls.addWidget(clear_btn)
+        c_layout.addWidget(clear_btn)
 
-        layout.addLayout(controls)
+        layout.addWidget(controls_frame)
 
-        # Charts
+        # Visual Charts
         charts_layout = QGridLayout()
         charts_layout.setSpacing(16)
 
-        self._download_chart = TrafficChart("⬇️ Download Speed", "#58a6ff")
-        self._upload_chart = TrafficChart("⬆️ Upload Speed", "#3fb950")
-
+        self._download_chart = TrafficChart("Ingress Throughput (Download)", COLOR_CYAN)
         charts_layout.addWidget(self._download_chart, 0, 0)
+
+        self._upload_chart = TrafficChart("Egress Throughput (Upload)", COLOR_ONLINE)
         charts_layout.addWidget(self._upload_chart, 0, 1)
 
         layout.addLayout(charts_layout)
 
-        # Statistics cards
-        stats_frame = QFrame()
-        stats_frame.setObjectName("card")
-        stats_layout = QGridLayout(stats_frame)
-        stats_layout.setSpacing(16)
+        # Statistics Cards Grid
+        stats_header = SectionHeader(
+            "Interface Metrics & Cumulative Counters",
+            "Totals measured since monitor daemon started"
+        )
+        layout.addWidget(stats_header)
 
-        self._stats_labels = {}
-        stats_data = [
-            ("Download Speed", "⬇️"), ("Upload Speed", "⬆️"),
-            ("Total Received", "📥"), ("Total Sent", "📤"),
-            ("Packets Received", "📬"), ("Packets Sent", "📦"),
-        ]
+        stats_grid = QGridLayout()
+        stats_grid.setSpacing(16)
 
-        for i, (name, icon) in enumerate(stats_data):
-            row, col = divmod(i, 3)
+        self._card_down_speed = StatCard("Download Speed", "0 B/s", "Current RX velocity", COLOR_CYAN)
+        self._card_up_speed = StatCard("Upload Speed", "0 B/s", "Current TX velocity", COLOR_ONLINE)
+        self._card_total_recv = StatCard("Total Received", "0 B", "All captured RX bytes", COLOR_CYAN)
+        self._card_total_sent = StatCard("Total Sent", "0 B", "All captured TX bytes", COLOR_ONLINE)
+        self._card_pkts_recv = StatCard("Packets Received", "0", "Total RX packets", COLOR_WARNING)
+        self._card_pkts_sent = StatCard("Packets Sent", "0", "Total TX packets", COLOR_PURPLE)
 
-            frame = QFrame()
-            fl = QVBoxLayout(frame)
-            fl.setContentsMargins(8, 8, 8, 8)
+        stats_grid.addWidget(self._card_down_speed, 0, 0)
+        stats_grid.addWidget(self._card_up_speed, 0, 1)
+        stats_grid.addWidget(self._card_total_recv, 0, 2)
+        stats_grid.addWidget(self._card_total_sent, 1, 0)
+        stats_grid.addWidget(self._card_pkts_recv, 1, 1)
+        stats_grid.addWidget(self._card_pkts_sent, 1, 2)
 
-            label = QLabel(f"{icon} {name}")
-            label.setObjectName("card_title")
-            fl.addWidget(label)
+        # For backwards compatibility with any existing reference to _stats_labels
+        self._stats_labels = {
+            "Download Speed": self._card_down_speed._value_lbl,
+            "Upload Speed": self._card_up_speed._value_lbl,
+            "Total Received": self._card_total_recv._value_lbl,
+            "Total Sent": self._card_total_sent._value_lbl,
+            "Packets Received": self._card_pkts_recv._value_lbl,
+            "Packets Sent": self._card_pkts_sent._value_lbl,
+        }
 
-            value = QLabel("0")
-            value.setObjectName("card_value_small")
-            fl.addWidget(value)
-
-            self._stats_labels[name] = value
-            stats_layout.addWidget(frame, row, col)
-
-        layout.addWidget(stats_frame)
-
+        layout.addLayout(stats_grid)
         layout.addStretch()
 
         scroll.setWidget(content)
@@ -260,24 +311,12 @@ class MonitorPage(QWidget):
         self._download_chart.add_point(stats.download_speed)
         self._upload_chart.add_point(stats.upload_speed)
 
-        self._stats_labels["Download Speed"].setText(
-            format_speed(stats.download_speed)
-        )
-        self._stats_labels["Upload Speed"].setText(
-            format_speed(stats.upload_speed)
-        )
-        self._stats_labels["Total Received"].setText(
-            format_bytes(stats.bytes_recv)
-        )
-        self._stats_labels["Total Sent"].setText(
-            format_bytes(stats.bytes_sent)
-        )
-        self._stats_labels["Packets Received"].setText(
-            f"{stats.packets_recv:,}"
-        )
-        self._stats_labels["Packets Sent"].setText(
-            f"{stats.packets_sent:,}"
-        )
+        self._card_down_speed.set_value(format_speed(stats.download_speed))
+        self._card_up_speed.set_value(format_speed(stats.upload_speed))
+        self._card_total_recv.set_value(format_bytes(stats.bytes_recv))
+        self._card_total_sent.set_value(format_bytes(stats.bytes_sent))
+        self._card_pkts_recv.set_value(f"{stats.packets_recv:,}")
+        self._card_pkts_sent.set_value(f"{stats.packets_sent:,}")
 
     def _on_interface_changed(self, index: int) -> None:
         """Handle interface selection change."""
@@ -290,10 +329,10 @@ class MonitorPage(QWidget):
         """Toggle pause/resume."""
         if self._monitor.is_paused:
             self._monitor.resume()
-            self._pause_btn.setText("⏸️ Pause")
+            self._pause_btn.setText("⏸  Pause Stream")
         else:
             self._monitor.pause()
-            self._pause_btn.setText("▶️ Resume")
+            self._pause_btn.setText("▶  Resume Stream")
 
     def _clear_data(self) -> None:
         """Clear chart data."""
@@ -313,5 +352,5 @@ class MonitorPage(QWidget):
             self._iface_combo.setCurrentIndex(idx)
 
     def cleanup(self) -> None:
-        """Nothing extra to clean up (monitor is stopped by main window)."""
+        """Clean up when closing."""
         pass

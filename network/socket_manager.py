@@ -1,6 +1,7 @@
 """TCP Server/Client and UDP Manager with Qt signals for thread-safe UI."""
 import socket
 import json
+import threading
 import struct
 import os
 import logging
@@ -10,6 +11,11 @@ from typing import Optional, Dict
 from pathlib import Path
 
 from PySide6.QtCore import QThread, Signal
+
+from network.network_utils import (
+    connect_dual_stack, create_server_socket,
+    resolve_socket_addresses, format_ip_port
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,20 +46,24 @@ class TCPServer(QThread):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._port: int = 5000
-        self._host: str = "0.0.0.0"
+        self._host: str = ""
+        self._ip_version: str = "auto"
         self._running: bool = False
         self._server_socket: Optional[socket.socket] = None
         self._clients: Dict[str, socket.socket] = {}
+        self._clients_lock = threading.Lock()
         self._max_clients: int = 20
         self._buffer_size: int = 4096
 
-    def configure(self, port: int = 5000, host: str = "0.0.0.0",
-                  max_clients: int = 20, buffer_size: int = 4096) -> None:
+    def configure(self, port: int = 5000, host: str = "",
+                  max_clients: int = 20, buffer_size: int = 4096,
+                  ip_version: str = "auto") -> None:
         """Configure server parameters."""
         self._port = port
         self._host = host
         self._max_clients = max_clients
         self._buffer_size = buffer_size
+        self._ip_version = ip_version or "auto"
 
     @property
     def is_running(self) -> bool:
@@ -87,10 +97,12 @@ class TCPServer(QThread):
         Returns:
             True if sent successfully.
         """
-        if client_addr in self._clients:
+        with self._clients_lock:
+            client_sock = self._clients.get(client_addr)
+        if client_sock:
             try:
                 data = message.encode('utf-8')
-                self._clients[client_addr].sendall(data)
+                client_sock.sendall(data)
                 return True
             except (OSError, BrokenPipeError) as e:
                 logger.error("Error sending to %s: %s", client_addr, e)
@@ -104,30 +116,38 @@ class TCPServer(QThread):
             message: Message to broadcast.
             exclude: Client address to exclude.
         """
-        for addr in list(self._clients.keys()):
+        with self._clients_lock:
+            addrs = list(self._clients.keys())
+        for addr in addrs:
             if addr != exclude:
                 self.send_to_client(addr, message)
 
     def run(self) -> None:
         """Main server loop."""
         try:
-            self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._server_socket = create_server_socket(
+                host=self._host,
+                port=self._port,
+                socktype=socket.SOCK_STREAM,
+                ip_version=self._ip_version,
+                backlog=self._max_clients,
+            )
             self._server_socket.settimeout(1.0)
-            self._server_socket.bind((self._host, self._port))
-            self._server_socket.listen(self._max_clients)
+            self._port = self._server_socket.getsockname()[1]
             self._running = True
 
             self.server_started.emit(self._port)
             self.status_changed.emit("RUNNING")
-            logger.info("TCP Server started on %s:%d", self._host, self._port)
+            logger.info("TCP Server started on %s (mode=%s)",
+                        format_ip_port(self._host or "::", self._port), self._ip_version)
 
             with ThreadPoolExecutor(max_workers=self._max_clients) as executor:
                 while self._running:
                     try:
                         client_socket, addr = self._server_socket.accept()
-                        client_addr = f"{addr[0]}:{addr[1]}"
-                        self._clients[client_addr] = client_socket
+                        client_addr = format_ip_port(addr[0], addr[1])
+                        with self._clients_lock:
+                            self._clients[client_addr] = client_socket
                         self.client_connected.emit(client_addr)
                         logger.info("Client connected: %s", client_addr)
 
@@ -159,7 +179,10 @@ class TCPServer(QThread):
         client_socket.settimeout(None)
 
         try:
-            while self._running and client_addr in self._clients:
+            while self._running:
+                with self._clients_lock:
+                    if client_addr not in self._clients:
+                        break
                 try:
                     data = client_socket.recv(self._buffer_size)
                     if not data:
@@ -179,19 +202,22 @@ class TCPServer(QThread):
 
     def _remove_client(self, client_addr: str) -> None:
         """Remove and clean up a client connection."""
-        if client_addr in self._clients:
+        with self._clients_lock:
+            client_sock = self._clients.pop(client_addr, None)
+        if client_sock:
             try:
-                self._clients[client_addr].close()
+                client_sock.close()
             except OSError:
                 pass
-            del self._clients[client_addr]
             self.client_disconnected.emit(client_addr)
             logger.info("Client disconnected: %s", client_addr)
 
     def _cleanup(self) -> None:
         """Clean up all connections."""
         self._running = False
-        for addr in list(self._clients.keys()):
+        with self._clients_lock:
+            addrs = list(self._clients.keys())
+        for addr in addrs:
             self._remove_client(addr)
         if self._server_socket:
             try:
@@ -227,18 +253,39 @@ class TCPClient(QThread):
         super().__init__(parent)
         self._host: str = ""
         self._port: int = 5000
+        self._ip_version: str = "auto"
         self._socket: Optional[socket.socket] = None
         self._running: bool = False
         self._buffer_size: int = 4096
         self._timeout: float = 5.0
+        self._user_id: Optional[int] = None
+        self._username: str = ""
+        self._conn_limit_service = None
+        self._policy_service = None
+        self._permission_service = None
+
+    def attach_services(self, db, user_id: Optional[int] = None, username: str = "",
+                        conn_limit_service=None, policy_service=None,
+                        permission_service=None) -> None:
+        """Attach Phase 04 access control & connection limit services."""
+        from services.connection_limit_service import ConnectionLimitService
+        from services.resource_policy_service import ResourcePolicyService
+        from services.permission_service import PermissionService
+        self._user_id = user_id
+        self._username = username
+        self._policy_service = policy_service or ResourcePolicyService(db)
+        self._conn_limit_service = conn_limit_service or ConnectionLimitService(db, policy_service=self._policy_service)
+        self._permission_service = permission_service or PermissionService(db)
 
     def configure(self, host: str, port: int,
-                  timeout: float = 5.0, buffer_size: int = 4096) -> None:
+                  timeout: float = 5.0, buffer_size: int = 4096,
+                  ip_version: str = "auto") -> None:
         """Configure client connection parameters."""
         self._host = host
         self._port = port
         self._timeout = timeout
         self._buffer_size = buffer_size
+        self._ip_version = ip_version or "auto"
 
     @property
     def is_connected(self) -> bool:
@@ -274,14 +321,45 @@ class TCPClient(QThread):
 
     def run(self) -> None:
         """Connect and listen for messages."""
+        session_key: Optional[str] = None
         try:
-            self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._socket.settimeout(self._timeout)
-            self._socket.connect((self._host, self._port))
+            if self._permission_service and self._user_id is not None:
+                ok, reason = self._permission_service.check_permission(
+                    self._user_id, "network.tcp.use", action="TCP_CONNECT", resource=f"{self._host}:{self._port}"
+                )
+                if not ok:
+                    self.connection_error.emit(reason)
+                    return
+
+            if self._policy_service and self._user_id is not None:
+                ok, reason = self._policy_service.validate_tcp_client(self._user_id)
+                if not ok:
+                    self.connection_error.emit(reason)
+                    return
+
+            if self._conn_limit_service:
+                ok, reason, session_key = self._conn_limit_service.acquire_session(
+                    connection_type="TCP_CLIENT",
+                    protocol="TCP",
+                    user_id=self._user_id,
+                    username=self._username,
+                    remote_address=self._host,
+                    remote_port=self._port,
+                )
+                if not ok:
+                    self.connection_error.emit(reason)
+                    return
+
+            self._socket = connect_dual_stack(
+                self._host, self._port,
+                socktype=socket.SOCK_STREAM,
+                timeout=self._timeout,
+                ip_version=self._ip_version,
+            )
             self._running = True
             self._socket.settimeout(1.0)  # For recv loop
 
-            server_addr = f"{self._host}:{self._port}"
+            server_addr = format_ip_port(self._host, self._port)
             self.connected.emit(server_addr)
             self.status_changed.emit("CONNECTED")
             logger.info("Connected to server %s", server_addr)
@@ -316,6 +394,8 @@ class TCPClient(QThread):
             self.connection_error.emit(f"Connection error: {str(e)}")
             logger.error("TCP Client error: %s", e)
         finally:
+            if self._conn_limit_service and session_key:
+                self._conn_limit_service.release_session(session_key)
             self._running = False
             if self._socket:
                 try:
@@ -350,14 +430,37 @@ class UDPManager(QThread):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._port: int = 5001
+        self._host: str = ""
+        self._ip_version: str = "auto"
         self._running: bool = False
         self._socket: Optional[socket.socket] = None
         self._buffer_size: int = 4096
+        self._user_id: Optional[int] = None
+        self._username: str = ""
+        self._conn_limit_service = None
+        self._policy_service = None
+        self._permission_service = None
 
-    def configure(self, port: int = 5001, buffer_size: int = 4096) -> None:
+    def attach_services(self, db, user_id: Optional[int] = None, username: str = "",
+                        conn_limit_service=None, policy_service=None,
+                        permission_service=None) -> None:
+        """Attach Phase 04 access control & connection limit services."""
+        from services.connection_limit_service import ConnectionLimitService
+        from services.resource_policy_service import ResourcePolicyService
+        from services.permission_service import PermissionService
+        self._user_id = user_id
+        self._username = username
+        self._policy_service = policy_service or ResourcePolicyService(db)
+        self._conn_limit_service = conn_limit_service or ConnectionLimitService(db, policy_service=self._policy_service)
+        self._permission_service = permission_service or PermissionService(db)
+
+    def configure(self, port: int = 5001, buffer_size: int = 4096,
+                  host: str = "", ip_version: str = "auto") -> None:
         """Configure UDP listener."""
         self._port = port
         self._buffer_size = buffer_size
+        self._host = host
+        self._ip_version = ip_version or "auto"
 
     @property
     def is_running(self) -> bool:
@@ -372,23 +475,53 @@ class UDPManager(QThread):
             except OSError:
                 pass
 
-    def send_message(self, target_ip: str, target_port: int, message: str) -> bool:
-        """Send a UDP message.
+    def send_message(self, target_ip: str, target_port: int, message: str,
+                     ip_version: str = "auto") -> bool:
+        """Send a UDP message over IPv4 or IPv6.
 
         Args:
-            target_ip: Target IP address.
+            target_ip: Target IP address or hostname.
             target_port: Target port number.
             message: Message to send.
+            ip_version: 'auto', 'ipv4', or 'ipv6'.
 
         Returns:
             True if sent successfully.
         """
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.settimeout(2.0)
-                sock.sendto(message.encode('utf-8'), (target_ip, target_port))
-                self.send_success.emit(f"{target_ip}:{target_port}")
-                return True
+            if self._permission_service and self._user_id is not None:
+                ok, reason = self._permission_service.check_permission(
+                    self._user_id, "network.udp.use", action="UDP_SEND", resource=f"{target_ip}:{target_port}"
+                )
+                if not ok:
+                    self.udp_error.emit(reason)
+                    return False
+
+            if self._policy_service and self._user_id is not None:
+                ok, reason = self._policy_service.validate_udp(self._user_id)
+                if not ok:
+                    self.udp_error.emit(reason)
+                    return False
+
+            candidates = resolve_socket_addresses(
+                target_ip, target_port,
+                socktype=socket.SOCK_DGRAM,
+                ip_version=ip_version,
+            )
+            last_err: Optional[Exception] = None
+            data = message.encode('utf-8')
+            for fam, stype, proto, _, sockaddr in candidates:
+                try:
+                    with socket.socket(fam, stype, proto) as sock:
+                        sock.settimeout(2.0)
+                        sock.sendto(data, sockaddr)
+                        self.send_success.emit(format_ip_port(target_ip, target_port))
+                        return True
+                except OSError as e:
+                    last_err = e
+            if last_err:
+                raise last_err
+            return False
         except OSError as e:
             self.udp_error.emit(f"UDP send error: {str(e)}")
             logger.error("UDP send error: %s", e)
@@ -397,20 +530,24 @@ class UDPManager(QThread):
     def run(self) -> None:
         """UDP listener loop."""
         try:
-            self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._socket = create_server_socket(
+                host=self._host,
+                port=self._port,
+                socktype=socket.SOCK_DGRAM,
+                ip_version=self._ip_version,
+            )
             self._socket.settimeout(1.0)
-            self._socket.bind(("0.0.0.0", self._port))
+            self._port = self._socket.getsockname()[1]
             self._running = True
 
             self.listener_started.emit(self._port)
-            logger.info("UDP Listener started on port %d", self._port)
+            logger.info("UDP Listener started on port %d (mode=%s)", self._port, self._ip_version)
 
             while self._running:
                 try:
                     data, addr = self._socket.recvfrom(self._buffer_size)
                     message = data.decode('utf-8', errors='replace')
-                    sender = f"{addr[0]}:{addr[1]}"
+                    sender = format_ip_port(addr[0], addr[1])
                     self.message_received.emit(sender, message)
 
                 except socket.timeout:
@@ -461,14 +598,49 @@ class FileTransferServer(QThread):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._port: int = 5003
+        self._host: str = ""
+        self._ip_version: str = "auto"
         self._running: bool = False
         self._save_dir: str = str(Path.home() / "Downloads")
         self._chunk_size: int = 8192
+        self._policy_service = None
+        self._block_service = None
+        self._member_service = None
+        self._audit_service = None
+        self._conn_limit_service = None
+        self._quota_service = None
+        self._rate_limit_service = None
+        self._permission_service = None
+
+    def attach_services(self, db, policy_service=None, block_service=None,
+                        audit_service=None, member_service=None,
+                        conn_limit_service=None, quota_service=None,
+                        rate_limit_service=None, permission_service=None) -> None:
+        """Attach database services for policy, quota, rate-limit, and access enforcement."""
+        from services.resource_policy_service import ResourcePolicyService
+        from services.block_service import BlockManagementService
+        from services.audit_service import AuditService
+        from services.member_service import MemberService
+        from services.connection_limit_service import ConnectionLimitService
+        from services.transfer_quota_service import TransferQuotaService
+        from services.transfer_rate_limit_service import TransferRateLimitService
+        from services.permission_service import PermissionService
+        self._audit_service = audit_service or AuditService(db)
+        self._policy_service = policy_service or ResourcePolicyService(db, self._audit_service)
+        self._block_service = block_service or BlockManagementService(db, self._audit_service)
+        self._member_service = member_service or MemberService(db, self._audit_service)
+        self._conn_limit_service = conn_limit_service or ConnectionLimitService(db, policy_service=self._policy_service, audit_service=self._audit_service)
+        self._quota_service = quota_service or TransferQuotaService(db, policy_service=self._policy_service)
+        self._rate_limit_service = rate_limit_service or TransferRateLimitService()
+        self._permission_service = permission_service or PermissionService(db, self._audit_service)
 
     def configure(self, port: int = 5003, save_dir: str = "",
-                  chunk_size: int = 8192) -> None:
+                  chunk_size: int = 8192, host: str = "",
+                  ip_version: str = "auto") -> None:
         """Configure file transfer server."""
         self._port = port
+        self._host = host
+        self._ip_version = ip_version or "auto"
         if save_dir:
             self._save_dir = save_dir
         self._chunk_size = chunk_size
@@ -481,20 +653,25 @@ class FileTransferServer(QThread):
         """Listen for incoming file transfers."""
         server_socket = None
         try:
-            server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server_socket = create_server_socket(
+                host=self._host,
+                port=self._port,
+                socktype=socket.SOCK_STREAM,
+                ip_version=self._ip_version,
+                backlog=5,
+            )
             server_socket.settimeout(1.0)
-            server_socket.bind(("0.0.0.0", self._port))
-            server_socket.listen(1)
+            self._port = server_socket.getsockname()[1]
             self._running = True
 
             self.server_ready.emit(self._port)
-            logger.info("File transfer server listening on port %d", self._port)
+            logger.info("File transfer server listening on port %d (mode=%s)",
+                        self._port, self._ip_version)
 
             while self._running:
                 try:
                     client_socket, addr = server_socket.accept()
-                    sender = f"{addr[0]}:{addr[1]}"
+                    sender = format_ip_port(addr[0], addr[1])
                     self._receive_file(client_socket, sender)
                 except socket.timeout:
                     continue
@@ -519,9 +696,14 @@ class FileTransferServer(QThread):
 
         Protocol:
             1. Receive 4-byte header length
-            2. Receive JSON header: {filename, file_size}
-            3. Receive file data in chunks
+            2. Receive JSON header: {filename, file_size, username}
+            3. Verify policy & block limits
+            4. Receive file data in chunks
         """
+        session_key: Optional[str] = None
+        usage_log_id: Optional[int] = None
+        save_path: Optional[str] = None
+        transfer_completed = False
         try:
             client_socket.settimeout(30.0)
 
@@ -537,26 +719,110 @@ class FileTransferServer(QThread):
                 return
             header = json.loads(header_data.decode('utf-8'))
 
-            filename = os.path.basename(header['filename'])
-            file_size = header['file_size']
+            raw_filename = header.get('filename', '')
+            file_size = int(header.get('file_size', 0))
+            username = header.get('username', '')
+
+            from services.transfer_quota_service import validate_safe_destination_path
+            path_ok, path_msg, safe_dest = validate_safe_destination_path(
+                self._save_dir, raw_filename, allow_overwrite=False
+            )
+            if not path_ok or safe_dest is None:
+                err_msg = f"REJECTED: {path_msg}"
+                client_socket.sendall(err_msg.encode('utf-8'))
+                self.transfer_error.emit(f"File transfer from {sender} rejected: {path_msg}")
+                return
+
+            filename = safe_dest.name
+            save_path = str(safe_dest)
+            member_id: Optional[int] = None
+            user_rate_bps = 0
+            max_allowed_bytes = 0
+
+            # Policy, Permission, Quota, and Block validation
+            if self._member_service and username:
+                member = self._member_service.get_member_by_username(username)
+                if member:
+                    member_id = member.id
+                    if self._block_service and self._block_service.is_blocked(member.id):
+                        err_msg = "REJECTED: Access blocked: You are restricted from transferring files."
+                        client_socket.sendall(err_msg.encode('utf-8'))
+                        self.transfer_error.emit(f"File transfer from {sender} blocked: Member {username} is blocked.")
+                        if self._audit_service:
+                            self._audit_service.log_event(
+                                actor_name=username,
+                                target_name=username,
+                                action="FILE_TRANSFER_BLOCKED",
+                                reason="Member is blocked",
+                                result="FAILED"
+                            )
+                        return
+
+                    if self._permission_service:
+                        perm_ok, perm_msg = self._permission_service.check_permission(
+                            member.id, "file.upload", action="FILE_UPLOAD", resource=filename
+                        )
+                        if not perm_ok:
+                            client_socket.sendall(f"REJECTED: {perm_msg}".encode('utf-8'))
+                            self.transfer_error.emit(f"File transfer from {sender} rejected: {perm_msg}")
+                            return
+
+                    if self._policy_service:
+                        allowed, pol_msg = self._policy_service.validate_file_send(member.id, file_size)
+                        if not allowed:
+                            err_msg = f"REJECTED: {pol_msg}"
+                            client_socket.sendall(err_msg.encode('utf-8'))
+                            self.transfer_error.emit(f"File transfer from {sender} rejected: {pol_msg}")
+                            if self._audit_service:
+                                self._audit_service.log_event(
+                                    actor_name=username,
+                                    target_name=username,
+                                    action="FILE_TRANSFER_REJECTED",
+                                    reason=pol_msg,
+                                    result="FAILED"
+                                )
+                            return
+                        eff_limits = self._policy_service.get_effective_limits(member.id)
+                        user_rate_bps = int(eff_limits.get("max_upload_speed_bps", 0))
+                        max_allowed_bytes = int(eff_limits.get("max_upload_size", 0))
+
+                    if self._quota_service:
+                        q_ok, q_msg = self._quota_service.validate_transfer_request(
+                            member.id, "UPLOAD", file_size
+                        )
+                        if not q_ok:
+                            client_socket.sendall(f"REJECTED: {q_msg}".encode('utf-8'))
+                            self.transfer_error.emit(f"File transfer from {sender} rejected: {q_msg}")
+                            return
+
+            if self._conn_limit_service:
+                c_ok, c_msg, session_key = self._conn_limit_service.acquire_session(
+                    connection_type="FILE_TRANSFER",
+                    protocol="TCP",
+                    user_id=member_id,
+                    username=username,
+                    remote_address=sender,
+                )
+                if not c_ok:
+                    client_socket.sendall(f"REJECTED: {c_msg}".encode('utf-8'))
+                    self.transfer_error.emit(f"File transfer from {sender} rejected: {c_msg}")
+                    return
+
+            if self._quota_service:
+                usage_log_id = self._quota_service.start_transfer_log(
+                    user_id=member_id,
+                    filename=filename,
+                    direction="UPLOAD",
+                    declared_bytes=file_size,
+                )
 
             self.transfer_started.emit(filename, file_size, sender)
             logger.info("Receiving file: %s (%d bytes) from %s",
                          filename, file_size, sender)
 
-            # Ensure save directory exists
-            os.makedirs(self._save_dir, exist_ok=True)
-            save_path = os.path.join(self._save_dir, filename)
-
-            # Avoid overwriting
-            base, ext = os.path.splitext(save_path)
-            counter = 1
-            while os.path.exists(save_path):
-                save_path = f"{base}_{counter}{ext}"
-                counter += 1
-
-            # Receive file data
+            # Receive file data with actual byte verification & rate limiting
             bytes_received = 0
+            start_ts = time.monotonic()
             with open(save_path, 'wb') as f:
                 while bytes_received < file_size:
                     remaining = file_size - bytes_received
@@ -564,20 +830,50 @@ class FileTransferServer(QThread):
                     data = client_socket.recv(chunk_size)
                     if not data:
                         raise ConnectionError("Connection lost during transfer")
+                    if max_allowed_bytes > 0 and (bytes_received + len(data)) > max_allowed_bytes:
+                        raise ValueError("Actual received bytes exceeded policy maximum file size.")
+                    if self._rate_limit_service:
+                        self._rate_limit_service.throttle(
+                            len(data),
+                            user_id=member_id,
+                            direction="UPLOAD",
+                            user_rate_bps=user_rate_bps,
+                        )
                     f.write(data)
                     bytes_received += len(data)
+                    if self._quota_service and member_id is not None:
+                        self._quota_service.record_transferred_bytes(member_id, "UPLOAD", len(data))
                     self.transfer_progress.emit(bytes_received, file_size)
+
+            elapsed = max(0.001, time.monotonic() - start_ts)
+            avg_bps = bytes_received / elapsed
+            if self._quota_service:
+                self._quota_service.finish_transfer_log(
+                    usage_log_id, bytes_received, "COMPLETED", peak_speed_bps=avg_bps, avg_speed_bps=avg_bps
+                )
 
             # Send acknowledgment
             client_socket.sendall(b"OK")
+            transfer_completed = True
 
             self.transfer_complete.emit(filename, save_path)
             logger.info("File received: %s -> %s", filename, save_path)
 
         except Exception as e:
+            if self._quota_service and usage_log_id is not None:
+                self._quota_service.finish_transfer_log(
+                    usage_log_id, 0, "FAILED", rejection_reason=str(e)
+                )
+            if not transfer_completed and save_path and os.path.exists(save_path):
+                try:
+                    os.remove(save_path)
+                except OSError:
+                    pass
             self.transfer_error.emit(f"File receive error: {str(e)}")
             logger.error("File receive error: %s", e)
         finally:
+            if self._conn_limit_service and session_key:
+                self._conn_limit_service.release_session(session_key)
             try:
                 client_socket.close()
             except OSError:
@@ -586,13 +882,13 @@ class FileTransferServer(QThread):
     @staticmethod
     def _recv_exact(sock: socket.socket, size: int) -> Optional[bytes]:
         """Receive exactly size bytes from socket."""
-        data = b""
+        data = bytearray()
         while len(data) < size:
             chunk = sock.recv(size - len(data))
             if not chunk:
                 return None
-            data += chunk
-        return data
+            data.extend(chunk)
+        return bytes(data)
 
 
 # ─── File Transfer Client ────────────────────────────────────────────
@@ -620,15 +916,20 @@ class FileTransferClient(QThread):
         self._target_port: int = 5003
         self._file_path: str = ""
         self._chunk_size: int = 8192
+        self._sender_username: str = ""
+        self._ip_version: str = "auto"
         self._cancelled: bool = False
 
     def configure(self, target_ip: str, target_port: int,
-                  file_path: str, chunk_size: int = 8192) -> None:
+                  file_path: str, chunk_size: int = 8192,
+                  sender_username: str = "", ip_version: str = "auto") -> None:
         """Configure file transfer."""
         self._target_ip = target_ip
         self._target_port = target_port
         self._file_path = file_path
         self._chunk_size = chunk_size
+        self._sender_username = sender_username
+        self._ip_version = ip_version or "auto"
         self._cancelled = False
 
     def cancel(self) -> None:
@@ -646,15 +947,19 @@ class FileTransferClient(QThread):
             filename = os.path.basename(self._file_path)
             file_size = os.path.getsize(self._file_path)
 
-            # Connect
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(10.0)
-            sock.connect((self._target_ip, self._target_port))
+            # Connect (Dual-Stack)
+            sock = connect_dual_stack(
+                self._target_ip, self._target_port,
+                socktype=socket.SOCK_STREAM,
+                timeout=10.0,
+                ip_version=self._ip_version,
+            )
 
             # Send header
             header = json.dumps({
                 'filename': filename,
                 'file_size': file_size,
+                'username': self._sender_username,
             }).encode('utf-8')
             sock.sendall(struct.pack('>I', len(header)))
             sock.sendall(header)
@@ -692,7 +997,13 @@ class FileTransferClient(QThread):
 
             # Wait for acknowledgment
             sock.settimeout(10.0)
-            ack = sock.recv(16)
+            ack = sock.recv(1024)
+            if ack != b"OK":
+                err_msg = ack.decode('utf-8', errors='replace')
+                if err_msg.startswith("REJECTED:"):
+                    err_msg = err_msg[9:].strip()
+                self.transfer_error.emit(f"Transfer rejected: {err_msg}")
+                return
 
             self.transfer_complete.emit(filename)
             logger.info("File sent successfully: %s", filename)
@@ -717,7 +1028,7 @@ class FileTransferClient(QThread):
 # ─── LAN Chat ────────────────────────────────────────────────────────
 
 class LANChatServer(QThread):
-    """TCP-based chat server for LAN messaging.
+    """TCP-based chat server for LAN messaging with admin moderation & access control.
 
     Signals:
         chat_message: (username: str, message: str, ip: str, timestamp: str)
@@ -726,6 +1037,7 @@ class LANChatServer(QThread):
         server_started: (port: int)
         server_stopped: ()
         chat_error: (error: str)
+        user_restricted: (username: str, reason: str)
     """
 
     chat_message = Signal(str, str, str, str)
@@ -734,17 +1046,69 @@ class LANChatServer(QThread):
     server_started = Signal(int)
     server_stopped = Signal()
     chat_error = Signal(str)
+    user_restricted = Signal(str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._port: int = 5002
+        self._host: str = ""
+        self._ip_version: str = "auto"
         self._running: bool = False
         self._server_socket: Optional[socket.socket] = None
-        self._clients: Dict[str, dict] = {}  # addr -> {socket, username}
+        self._clients: Dict[str, dict] = {}  # addr -> {socket, username, ip, member_id}
+        self._clients_lock = threading.Lock()
+        self._member_service = None
+        self._moderation_service = None
+        self._block_service = None
+        self._audit_service = None
 
-    def configure(self, port: int = 5002) -> None:
+    def attach_services(self, db, member_service=None, moderation_service=None,
+                        block_service=None, audit_service=None) -> None:
+        """Attach database services for authentication, moderation, and block enforcement."""
+        from services.member_service import MemberService
+        from services.chat_moderation_service import ChatModerationService
+        from services.block_service import BlockManagementService
+        from services.audit_service import AuditService
+        self._audit_service = audit_service or AuditService(db)
+        self._member_service = member_service or MemberService(db, self._audit_service)
+        self._moderation_service = moderation_service or ChatModerationService(db, self._audit_service)
+        self._block_service = block_service or BlockManagementService(db, self._audit_service)
+
+    def kick_user(self, username: str, reason: str = "Kicked by administrator") -> bool:
+        """Kick a user and terminate their connection."""
+        kicked = False
+        with self._clients_lock:
+            for addr, info in list(self._clients.items()):
+                if info.get('username') == username:
+                    sock = info.get('socket')
+                    try:
+                        sock.sendall(json.dumps({'type': 'kicked', 'reason': reason}).encode('utf-8') + b'\n')
+                        sock.close()
+                    except OSError:
+                        pass
+                    kicked = True
+        return kicked
+
+    def notify_user_policy(self, username: str, allow_chat: bool, reason: str = "") -> None:
+        """Notify a connected client that their chat policy changed."""
+        with self._clients_lock:
+            for addr, info in self._clients.items():
+                if info.get('username') == username:
+                    sock = info.get('socket')
+                    try:
+                        sock.sendall(json.dumps({
+                            'type': 'policy_notice',
+                            'allow_chat': allow_chat,
+                            'message': reason
+                        }).encode('utf-8') + b'\n')
+                    except OSError:
+                        pass
+
+    def configure(self, port: int = 5002, host: str = "", ip_version: str = "auto") -> None:
         """Configure chat server."""
         self._port = port
+        self._host = host
+        self._ip_version = ip_version or "auto"
 
     def stop(self) -> None:
         """Stop the chat server."""
@@ -765,7 +1129,9 @@ class LANChatServer(QThread):
             'timestamp': time.strftime("%H:%M:%S"),
         }).encode('utf-8')
 
-        for addr, info in list(self._clients.items()):
+        with self._clients_lock:
+            clients_snapshot = list(self._clients.items())
+        for addr, info in clients_snapshot:
             if addr != exclude:
                 try:
                     info['socket'].sendall(msg_data + b'\n')
@@ -775,26 +1141,33 @@ class LANChatServer(QThread):
     def run(self) -> None:
         """Chat server main loop."""
         try:
-            self._server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._server_socket = create_server_socket(
+                host=self._host,
+                port=self._port,
+                socktype=socket.SOCK_STREAM,
+                ip_version=self._ip_version,
+                backlog=20,
+            )
             self._server_socket.settimeout(1.0)
-            self._server_socket.bind(("0.0.0.0", self._port))
-            self._server_socket.listen(20)
+            self._port = self._server_socket.getsockname()[1]
             self._running = True
 
             self.server_started.emit(self._port)
-            logger.info("LAN Chat server started on port %d", self._port)
+            logger.info("LAN Chat server started on port %d (mode=%s)",
+                        self._port, self._ip_version)
 
             with ThreadPoolExecutor(max_workers=20) as executor:
                 while self._running:
                     try:
                         client_socket, addr = self._server_socket.accept()
-                        client_addr = f"{addr[0]}:{addr[1]}"
-                        self._clients[client_addr] = {
-                            'socket': client_socket,
-                            'username': 'Unknown',
-                            'ip': addr[0],
-                        }
+                        client_addr = format_ip_port(addr[0], addr[1])
+                        with self._clients_lock:
+                            self._clients[client_addr] = {
+                                'socket': client_socket,
+                                'username': 'Unknown',
+                                'ip': addr[0],
+                                'member_id': None,
+                            }
                         executor.submit(self._handle_chat_client,
                                         client_socket, client_addr, addr[0])
                     except socket.timeout:
@@ -813,7 +1186,10 @@ class LANChatServer(QThread):
         buffer = ""
         try:
             sock.settimeout(None)
-            while self._running and addr in self._clients:
+            while self._running:
+                with self._clients_lock:
+                    if addr not in self._clients:
+                        break
                 try:
                     data = sock.recv(4096)
                     if not data:
@@ -833,10 +1209,47 @@ class LANChatServer(QThread):
 
                             if msg_type == 'join':
                                 username = msg.get('username', 'Unknown')
-                                if addr in self._clients:
-                                    self._clients[addr]['username'] = username
+                                member_id = None
+                                if self._member_service:
+                                    member = self._member_service.get_member_by_username(username)
+                                    if member:
+                                        member_id = member.id
+                                        # Check block
+                                        if self._block_service and self._block_service.is_blocked(member.id):
+                                            block_info = self._block_service.get_active_block(member.id)
+                                            b_reason = block_info.reason if block_info else "Account blocked"
+                                            sock.sendall(json.dumps({
+                                                'type': 'error',
+                                                'code': 'BLOCKED',
+                                                'message': f"Access blocked: {b_reason}"
+                                            }).encode('utf-8') + b'\n')
+                                            self.user_restricted.emit(username, f"Join rejected (Blocked: {b_reason})")
+                                            if self._audit_service:
+                                                self._audit_service.log_event(
+                                                    actor_name=username,
+                                                    target_name=username,
+                                                    action="CHAT_JOIN_BLOCKED",
+                                                    reason=b_reason,
+                                                    result="FAILED"
+                                                )
+                                            return
+
+                                        # Check policy notice
+                                        if self._moderation_service:
+                                            allowed, m_reason = self._moderation_service.is_chat_allowed(member.id)
+                                            if not allowed:
+                                                sock.sendall(json.dumps({
+                                                    'type': 'policy_notice',
+                                                    'allow_chat': False,
+                                                    'message': m_reason
+                                                }).encode('utf-8') + b'\n')
+
+                                with self._clients_lock:
+                                    if addr in self._clients:
+                                        self._clients[addr]['username'] = username
+                                        self._clients[addr]['member_id'] = member_id
+
                                 self.user_joined.emit(username, ip)
-                                # Notify others
                                 self.broadcast_message(
                                     "System",
                                     f"{username} has joined the chat",
@@ -844,14 +1257,68 @@ class LANChatServer(QThread):
                                 )
 
                             elif msg_type == 'message':
-                                username = self._clients.get(
-                                    addr, {}
-                                ).get('username', 'Unknown')
+                                with self._clients_lock:
+                                    client_info = self._clients.get(addr, {})
+                                    username = client_info.get('username', 'Unknown')
+                                    member_id = client_info.get('member_id')
                                 message = msg.get('message', '')
                                 timestamp = msg.get(
                                     'timestamp',
                                     time.strftime("%H:%M:%S")
                                 )
+
+                                # If member_id was not resolved at join, try to look up now
+                                if member_id is None and self._member_service:
+                                    m_lookup = self._member_service.get_member_by_username(username)
+                                    if m_lookup:
+                                        member_id = m_lookup.id
+                                        with self._clients_lock:
+                                            if addr in self._clients:
+                                                self._clients[addr]['member_id'] = member_id
+
+                                # 1. Block Check
+                                if self._block_service and member_id and self._block_service.is_blocked(member_id):
+                                    sock.sendall(json.dumps({
+                                        'type': 'error',
+                                        'code': 'BLOCKED',
+                                        'message': "Access blocked: You are restricted from using LAN services."
+                                    }).encode('utf-8') + b'\n')
+                                    self.user_restricted.emit(username, "Blocked member attempted to send message")
+                                    continue
+
+                                # 2. Chat Moderation Check (Ban Chat / Mute)
+                                if self._moderation_service and member_id:
+                                    allowed, m_reason = self._moderation_service.is_chat_allowed(member_id)
+                                    if not allowed:
+                                        sock.sendall(json.dumps({
+                                            'type': 'error',
+                                            'code': 'MUTED',
+                                            'message': f"Cannot send message: {m_reason}"
+                                        }).encode('utf-8') + b'\n')
+                                        self.user_restricted.emit(username, f"Message rejected: {m_reason}")
+                                        if self._audit_service:
+                                            self._audit_service.log_event(
+                                                actor_name=username,
+                                                target_name=username,
+                                                action="CHAT_MESSAGE_REJECTED",
+                                                reason=m_reason,
+                                                result="FAILED"
+                                            )
+                                        continue
+
+                                # 3. Rate Limit Check
+                                if self._moderation_service:
+                                    allowed, r_msg = self._moderation_service.check_rate_limit(username or addr)
+                                    if not allowed:
+                                        sock.sendall(json.dumps({
+                                            'type': 'error',
+                                            'code': 'RATE_LIMIT',
+                                            'message': r_msg
+                                        }).encode('utf-8') + b'\n')
+                                        self.user_restricted.emit(username, "Rate limit exceeded")
+                                        continue
+
+                                # If checks pass, broadcast!
                                 self.chat_message.emit(
                                     username, message, ip, timestamp
                                 )
@@ -873,21 +1340,24 @@ class LANChatServer(QThread):
 
     def _remove_client(self, addr: str) -> None:
         """Remove a chat client."""
-        if addr in self._clients:
-            username = self._clients[addr].get('username', 'Unknown')
-            ip = self._clients[addr].get('ip', '')
+        with self._clients_lock:
+            client_info = self._clients.pop(addr, None)
+        if client_info:
+            username = client_info.get('username', 'Unknown')
+            ip = client_info.get('ip', '')
             try:
-                self._clients[addr]['socket'].close()
+                client_info['socket'].close()
             except OSError:
                 pass
-            del self._clients[addr]
             self.user_left.emit(username, ip)
             self.broadcast_message("System", f"{username} has left the chat")
 
     def _cleanup(self) -> None:
         """Clean up all resources."""
         self._running = False
-        for addr in list(self._clients.keys()):
+        with self._clients_lock:
+            addrs = list(self._clients.keys())
+        for addr in addrs:
             self._remove_client(addr)
         if self._server_socket:
             try:
@@ -898,33 +1368,38 @@ class LANChatServer(QThread):
 
 
 class LANChatClient(QThread):
-    """TCP-based chat client.
+    """TCP-based chat client with policy and moderation awareness.
 
     Signals:
         connected: ()
         disconnected: ()
         chat_message: (username: str, message: str, timestamp: str)
         chat_error: (error: str)
+        policy_updated: (allow_chat: bool, message: str)
     """
 
     connected = Signal()
     disconnected = Signal()
     chat_message = Signal(str, str, str)
     chat_error = Signal(str)
+    policy_updated = Signal(bool, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._host: str = ""
         self._port: int = 5002
         self._username: str = ""
+        self._ip_version: str = "auto"
         self._socket: Optional[socket.socket] = None
         self._running: bool = False
 
-    def configure(self, host: str, port: int, username: str) -> None:
+    def configure(self, host: str, port: int, username: str,
+                  ip_version: str = "auto") -> None:
         """Configure chat client."""
         self._host = host
         self._port = port
         self._username = username
+        self._ip_version = ip_version or "auto"
 
     @property
     def is_connected(self) -> bool:
@@ -960,9 +1435,12 @@ class LANChatClient(QThread):
     def run(self) -> None:
         """Connect and listen for messages."""
         try:
-            self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self._socket.settimeout(5.0)
-            self._socket.connect((self._host, self._port))
+            self._socket = connect_dual_stack(
+                self._host, self._port,
+                socktype=socket.SOCK_STREAM,
+                timeout=5.0,
+                ip_version=self._ip_version,
+            )
             self._running = True
             self._socket.settimeout(1.0)
 
@@ -993,12 +1471,27 @@ class LANChatClient(QThread):
                             continue
                         try:
                             msg = json.loads(line)
-                            if msg.get('type') == 'message':
+                            mtype = msg.get('type')
+                            if mtype == 'message':
                                 self.chat_message.emit(
                                     msg.get('username', 'Unknown'),
                                     msg.get('message', ''),
                                     msg.get('timestamp', ''),
                                 )
+                            elif mtype == 'policy_notice':
+                                self.policy_updated.emit(
+                                    bool(msg.get('allow_chat', True)),
+                                    msg.get('message', '')
+                                )
+                            elif mtype == 'error':
+                                err_msg = msg.get('message', '')
+                                code = msg.get('code', '')
+                                self.chat_error.emit(err_msg)
+                                if code == 'MUTED':
+                                    self.policy_updated.emit(False, err_msg)
+                            elif mtype == 'kicked':
+                                self.chat_error.emit(f"You were kicked: {msg.get('reason', '')}")
+                                self.disconnect_chat()
                         except json.JSONDecodeError:
                             continue
 
@@ -1025,3 +1518,4 @@ class LANChatClient(QThread):
                     pass
                 self._socket = None
             self.disconnected.emit()
+

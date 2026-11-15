@@ -53,6 +53,11 @@ class InMemoryHandler(logging.Handler):
             return [r for r in self.records if r['level'] == level]
         return list(self.records)
 
+    @property
+    def record_count(self) -> int:
+        """Return the number of records stored."""
+        return len(self.records)
+
     def clear(self) -> None:
         """Clear all stored records."""
         self.records.clear()

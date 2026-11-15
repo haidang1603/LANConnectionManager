@@ -1,33 +1,52 @@
-"""Devices page with LAN scanner and device table."""
+"""Devices page with LAN scanner and enterprise device table."""
 import logging
+from typing import Optional
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
     QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QProgressBar, QHeaderView, QComboBox, QAbstractItemView,
-    QScrollArea
+    QScrollArea, QApplication, QStackedWidget
 )
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont, QBrush
 
+from app.constants import DeviceType
+from database.database import DatabaseManager
+from database.repository import DeviceRepository, SettingsRepository
+from services.device_discovery_service import DeviceDiscoveryService
 from services.device_service import DeviceService
 from network.scanner import LANScanner
-from network.network_utils import get_active_interface, get_subnet_info
-from utils.validators import validate_ip, validate_subnet
+from network.network_utils import get_active_interface, get_default_gateways, get_subnet_info, normalize_ip_address
+from utils.validators import (
+    validate_ip, validate_subnet, validate_ip_range, validate_ip_or_hostname
+)
 from utils.helpers import format_ping
+from ui.components import (
+    StatusBadge, SearchBar, DataTable, EmptyStateWidget, SectionHeader,
+    COLOR_ONLINE, COLOR_OFFLINE, COLOR_WARNING, COLOR_CYAN
+)
+from ui.dialogs.device_details_dialog import DeviceDetailsDialog
 
 logger = logging.getLogger(__name__)
 
 
 class DevicesPage(QWidget):
-    """Device scanner and management page."""
+    """Enterprise device scanner and management page."""
 
     show_toast = Signal(str, str)
 
-    def __init__(self, device_service: DeviceService, parent=None):
+    def __init__(self, device_service: DeviceService, db: Optional[DatabaseManager] = None, parent=None):
         super().__init__(parent)
         self._device_service = device_service
+        self._db = db or getattr(getattr(device_service, 'repo', None), 'db', None)
+        self._settings_repo = SettingsRepository(self._db) if self._db else None
+        self._device_repo = DeviceRepository(self._db) if self._db else None
+        self._discovery_service = DeviceDiscoveryService(self._db) if self._db else None
         self._scanner = LANScanner()
         self._is_scanning = False
+        self._seen_device_ids: set[int] = set()
+        self._gateway_ips: set[str] = set()
 
         self._setup_ui()
         self._connect_signals()
@@ -40,139 +59,203 @@ class DevicesPage(QWidget):
 
         content = QWidget()
         layout = QVBoxLayout(content)
-        layout.setContentsMargins(24, 0, 24, 24)
-        layout.setSpacing(16)
+        layout.setContentsMargins(24, 20, 24, 24)
+        layout.setSpacing(18)
 
-        # Header
-        title = QLabel("Devices")
-        title.setObjectName("page_title")
-        layout.addWidget(title)
+        # ─── Top Header Section ────────────────
+        header = SectionHeader(
+            "Dual-Stack Device Discovery (ARP & NDP)",
+            "Scan IPv4/IPv6 devices, inspect NDP Neighbor Cache, and verify ICMP/ICMPv6 latency"
+        )
+        layout.addWidget(header)
 
-        subtitle = QLabel("Scan and manage devices in your local network")
-        subtitle.setObjectName("page_subtitle")
-        layout.addWidget(subtitle)
-
-        # ─── Scan Controls ──────────────────────
+        # ─── Scan Controls Card ────────────────
         controls = QFrame()
         controls.setObjectName("card")
+        controls.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         controls_layout = QVBoxLayout(controls)
+        controls_layout.setContentsMargins(20, 18, 20, 18)
+        controls_layout.setSpacing(14)
 
-        # Scan mode
-        mode_row = QHBoxLayout()
-        mode_row.addWidget(QLabel("Scan Mode:"))
+        # Control Row
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(12)
+
+        mode_lbl = QLabel("Scan Target:")
+        mode_lbl.setProperty("role", "muted")
+        mode_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        ctrl_row.addWidget(mode_lbl)
 
         self._scan_mode = QComboBox()
         self._scan_mode.addItems([
-            "Auto-detect Subnet",
+            "Auto-detect Subnet (Dual-Stack)",
             "Custom Subnet (CIDR)",
-            "IP Range"
+            "IP Address Range",
+            "IPv6 Neighbor Discovery (NDP)",
+            "Single IP / Hostname",
         ])
+        self._scan_mode.setMinimumWidth(210)
         self._scan_mode.currentIndexChanged.connect(self._on_mode_changed)
-        mode_row.addWidget(self._scan_mode)
-        mode_row.addStretch()
-        controls_layout.addLayout(mode_row)
+        ctrl_row.addWidget(self._scan_mode)
+
+        self._scan_ip_ver = QComboBox()
+        self._scan_ip_ver.addItems(["All (IPv4 + IPv6)", "IPv4 Only", "IPv6 Only"])
+        self._scan_ip_ver.setMinimumWidth(130)
+        ctrl_row.addWidget(self._scan_ip_ver)
 
         # Subnet input
-        self._subnet_row = QHBoxLayout()
-        self._subnet_row_widget = QWidget()
-        subnet_layout = QHBoxLayout(self._subnet_row_widget)
-        subnet_layout.setContentsMargins(0, 0, 0, 0)
-        subnet_layout.addWidget(QLabel("Subnet:"))
         self._subnet_input = QLineEdit()
-        self._subnet_input.setPlaceholderText("e.g., 192.168.1.0/24")
-        subnet_layout.addWidget(self._subnet_input)
-        self._subnet_row_widget.setVisible(False)
-        controls_layout.addWidget(self._subnet_row_widget)
+        self._subnet_input.setPlaceholderText("e.g. 192.168.1.0/24")
+        self._subnet_input.setVisible(False)
+        self._subnet_input.setMinimumWidth(180)
+        ctrl_row.addWidget(self._subnet_input)
 
-        # IP range input
-        self._range_row_widget = QWidget()
-        range_layout = QHBoxLayout(self._range_row_widget)
-        range_layout.setContentsMargins(0, 0, 0, 0)
-        range_layout.addWidget(QLabel("Start IP:"))
+        # Range input
         self._start_ip = QLineEdit()
-        self._start_ip.setPlaceholderText("192.168.1.1")
-        range_layout.addWidget(self._start_ip)
-        range_layout.addWidget(QLabel("End IP:"))
+        self._start_ip.setPlaceholderText("Start IP (e.g. 192.168.1.1)")
+        self._start_ip.setVisible(False)
+        self._start_ip.setMinimumWidth(140)
+        ctrl_row.addWidget(self._start_ip)
+
         self._end_ip = QLineEdit()
-        self._end_ip.setPlaceholderText("192.168.1.254")
-        range_layout.addWidget(self._end_ip)
-        self._range_row_widget.setVisible(False)
-        controls_layout.addWidget(self._range_row_widget)
+        self._end_ip.setPlaceholderText("End IP (e.g. 192.168.1.254)")
+        self._end_ip.setVisible(False)
+        self._end_ip.setMinimumWidth(140)
+        ctrl_row.addWidget(self._end_ip)
 
-        # Buttons row
-        btn_row = QHBoxLayout()
+        # Single IP / Hostname input
+        self._target_input = QLineEdit()
+        self._target_input.setPlaceholderText("IPv4, IPv6 (e.g. fe80::1%14), or hostname")
+        self._target_input.setVisible(False)
+        self._target_input.setMinimumWidth(220)
+        ctrl_row.addWidget(self._target_input)
 
-        self._scan_btn = QPushButton("🔍  Scan Network")
+        ctrl_row.addStretch()
+
+        # Action Buttons
+        self._scan_btn = QPushButton("Start Scan")
+        self._scan_btn.setProperty("variant", "primary")
         self._scan_btn.setCursor(Qt.PointingHandCursor)
         self._scan_btn.clicked.connect(self._start_scan)
-        btn_row.addWidget(self._scan_btn)
+        ctrl_row.addWidget(self._scan_btn)
 
-        self._stop_btn = QPushButton("⬛  Stop")
-        self._stop_btn.setObjectName("danger_button")
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.setProperty("variant", "danger")
         self._stop_btn.setCursor(Qt.PointingHandCursor)
         self._stop_btn.setEnabled(False)
         self._stop_btn.clicked.connect(self._stop_scan)
-        btn_row.addWidget(self._stop_btn)
+        ctrl_row.addWidget(self._stop_btn)
 
-        refresh_btn = QPushButton("🔄  Refresh List")
-        refresh_btn.setObjectName("secondary_button")
+        refresh_btn = QPushButton("Refresh")
         refresh_btn.setCursor(Qt.PointingHandCursor)
         refresh_btn.clicked.connect(self._load_devices)
-        btn_row.addWidget(refresh_btn)
+        ctrl_row.addWidget(refresh_btn)
 
-        btn_row.addStretch()
+        controls_layout.addLayout(ctrl_row)
 
-        self._status_label = QLabel("")
-        btn_row.addWidget(self._status_label)
+        # Progress bar & Status
+        self._progress_box = QWidget()
+        p_layout = QVBoxLayout(self._progress_box)
+        p_layout.setContentsMargins(0, 4, 0, 0)
+        p_layout.setSpacing(6)
 
-        controls_layout.addLayout(btn_row)
+        p_info_row = QHBoxLayout()
+        self._status_label = QLabel("Ready to scan")
+        self._status_label.setProperty("role", "muted")
+        self._status_label.setStyleSheet("font-size: 12px; font-weight: 500;")
+        p_info_row.addWidget(self._status_label)
 
-        # Progress bar
+        self._progress_pct_lbl = QLabel("")
+        self._progress_pct_lbl.setProperty("role", "mono")
+        self._progress_pct_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        p_info_row.addWidget(self._progress_pct_lbl, alignment=Qt.AlignRight)
+        p_layout.addLayout(p_info_row)
+
         self._progress = QProgressBar()
-        self._progress.setVisible(False)
-        controls_layout.addWidget(self._progress)
+        self._progress.setFixedHeight(8)
+        self._progress.setTextVisible(False)
+        p_layout.addWidget(self._progress)
+        self._progress_box.setVisible(False)
+        controls_layout.addWidget(self._progress_box)
 
         layout.addWidget(controls)
 
-        # ─── Search / Filter ────────────────────
+        # ─── Search / Filter Bar ───────────────
         filter_row = QHBoxLayout()
-        self._search_input = QLineEdit()
-        self._search_input.setPlaceholderText("🔍 Search by IP, hostname, or MAC...")
-        self._search_input.textChanged.connect(self._filter_table)
-        filter_row.addWidget(self._search_input)
+        filter_row.setSpacing(12)
+
+        self._search_input = SearchBar("Search device by IP, hostname, or MAC address...")
+        self._search_input.text_changed.connect(self._filter_table)
+        filter_row.addWidget(self._search_input, 1)
+
+        status_lbl = QLabel("Filter:")
+        status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 600;")
+        filter_row.addWidget(status_lbl)
 
         self._status_filter = QComboBox()
-        self._status_filter.addItems(["All", "Online", "Offline"])
+        self._status_filter.addItems(["All Statuses", "Online Only", "Stale Only", "Offline Only"])
         self._status_filter.currentIndexChanged.connect(self._filter_table)
         filter_row.addWidget(self._status_filter)
 
+        self._version_filter = QComboBox()
+        self._version_filter.addItems(["All Versions", "IPv4", "IPv6"])
+        self._version_filter.currentIndexChanged.connect(self._filter_table)
+        filter_row.addWidget(self._version_filter)
+
+        self._type_filter = QComboBox()
+        self._type_filter.addItem("All Types")
+        for dt in DeviceType:
+            self._type_filter.addItem(dt.value)
+        self._type_filter.currentIndexChanged.connect(self._filter_table)
+        filter_row.addWidget(self._type_filter)
+
+        self._details_btn = QPushButton("Inspect Device")
+        self._details_btn.setCursor(Qt.PointingHandCursor)
+        self._details_btn.clicked.connect(self._open_selected_device_details)
+        filter_row.addWidget(self._details_btn)
+
         layout.addLayout(filter_row)
 
-        # ─── Device Table ───────────────────────
-        self._table = QTableWidget()
-        self._table.setAlternatingRowColors(True)
-        self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self._table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self._table.setSortingEnabled(True)
-        self._table.setColumnCount(6)
-        self._table.setHorizontalHeaderLabels([
-            "Status", "IP Address", "Hostname", "MAC Address",
-            "Ping", "Last Seen"
-        ])
+        # ─── Stacked View (Table vs Empty State)
+        self._view_stack = QStackedWidget()
 
+        # Device Table
+        self._table = DataTable([
+            "Status", "IP Address", "IP Ver", "Hostname", "Device Type",
+            "MAC Address", "Vendor", "Discovery", "Latency", "Last Discovered"
+        ])
         header = self._table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.Interactive)
-        header.setSectionResizeMode(2, QHeaderView.Stretch)
-        header.setSectionResizeMode(3, QHeaderView.Interactive)
-        header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(2, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.Interactive)
         header.setSectionResizeMode(5, QHeaderView.Interactive)
+        header.setSectionResizeMode(6, QHeaderView.Interactive)
+        header.setSectionResizeMode(7, QHeaderView.Interactive)
+        header.setSectionResizeMode(8, QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(9, QHeaderView.Interactive)
+        self._table.setColumnWidth(1, 175)
+        self._table.setColumnWidth(4, 120)
+        self._table.setColumnWidth(5, 145)
+        self._table.setColumnWidth(6, 130)
+        self._table.setColumnWidth(7, 125)
+        self._table.setColumnWidth(9, 150)
+        self._table.doubleClicked.connect(lambda _idx: self._open_selected_device_details())
 
-        self._table.setColumnWidth(1, 140)
-        self._table.setColumnWidth(3, 160)
-        self._table.setColumnWidth(5, 160)
+        self._view_stack.addWidget(self._table)
 
-        layout.addWidget(self._table, 1)
+        # Empty State
+        self._empty_state = EmptyStateWidget(
+            title="No LAN Devices Found",
+            message="No scanned hardware records exist in the local database. Choose a scan mode and click 'Start Scan' to begin subnet discovery.",
+            icon="📡",
+            action_text="Start Auto Scan",
+            on_action=self._start_scan
+        )
+        self._view_stack.addWidget(self._empty_state)
+
+        layout.addWidget(self._view_stack, 1)
 
         scroll.setWidget(content)
         outer = QVBoxLayout(self)
@@ -181,7 +264,7 @@ class DevicesPage(QWidget):
 
     def _connect_signals(self) -> None:
         """Connect scanner signals."""
-        self._scanner.device_found.connect(self._on_device_found)
+        self._scanner.observation_found.connect(self._on_observation_found)
         self._scanner.scan_progress.connect(self._on_scan_progress)
         self._scanner.scan_complete.connect(self._on_scan_complete)
         self._scanner.scan_error.connect(self._on_scan_error)
@@ -189,8 +272,31 @@ class DevicesPage(QWidget):
 
     def _on_mode_changed(self, index: int) -> None:
         """Handle scan mode selection change."""
-        self._subnet_row_widget.setVisible(index == 1)
-        self._range_row_widget.setVisible(index == 2)
+        self._subnet_input.setVisible(index == 1)
+        self._start_ip.setVisible(index == 2)
+        self._end_ip.setVisible(index == 2)
+        self._target_input.setVisible(index == 4)
+
+    def _get_scan_ip_version_mode(self) -> str:
+        """Map scan IP version combo box to 'all', 'ipv4', or 'ipv6'."""
+        idx = self._scan_ip_ver.currentIndex()
+        if idx == 1:
+            return "ipv4"
+        if idx == 2:
+            return "ipv6"
+        return "all"
+
+    def _get_scan_config(self) -> tuple[float, int]:
+        """Get scan timeout and thread count from settings or defaults."""
+        timeout = 1.0
+        thread_count = 50
+        if self._settings_repo:
+            try:
+                timeout = float(self._settings_repo.get("scan_timeout", "1"))
+                thread_count = int(self._settings_repo.get("scan_threads", "50"))
+            except (ValueError, TypeError) as e:
+                logger.warning("Error reading scan settings, using defaults: %s", e)
+        return timeout, thread_count
 
     def _start_scan(self) -> None:
         """Start network scanning."""
@@ -198,31 +304,68 @@ class DevicesPage(QWidget):
             return
 
         mode = self._scan_mode.currentIndex()
+        timeout, thread_count = self._get_scan_config()
+        ip_ver_mode = self._get_scan_ip_version_mode()
 
         if mode == 0:
-            # Auto-detect
-            self._scanner.configure(timeout=1.0, thread_count=50)
+            self._scanner.configure(
+                ip_version_mode=ip_ver_mode, timeout=timeout, thread_count=thread_count
+            )
         elif mode == 1:
             subnet = self._subnet_input.text().strip()
             if not validate_subnet(subnet):
                 self.show_toast.emit("Invalid subnet format. Use CIDR (e.g., 192.168.1.0/24)", "error")
                 return
-            self._scanner.configure(subnet=subnet, timeout=1.0, thread_count=50)
+            self._scanner.configure(
+                subnet=subnet, ip_version_mode=ip_ver_mode,
+                timeout=timeout, thread_count=thread_count
+            )
         elif mode == 2:
             start = self._start_ip.text().strip()
             end = self._end_ip.text().strip()
-            if not validate_ip(start) or not validate_ip(end):
-                self.show_toast.emit("Invalid IP address format", "error")
+            if not validate_ip_range(start, end):
+                self.show_toast.emit("Invalid IP range (same IP version and start <= end required)", "error")
                 return
-            self._scanner.configure(start_ip=start, end_ip=end,
-                                    timeout=1.0, thread_count=50)
+            self._scanner.configure(
+                start_ip=start, end_ip=end, ip_version_mode=ip_ver_mode,
+                timeout=timeout, thread_count=thread_count
+            )
+        elif mode == 3:
+            # IPv6 Neighbor Discovery (NDP)
+            self._scanner.configure(
+                ip_version_mode="ipv6", include_ndp=True,
+                timeout=timeout, thread_count=thread_count
+            )
+        elif mode == 4:
+            target = self._target_input.text().strip()
+            if not validate_ip_or_hostname(target):
+                self.show_toast.emit("Enter a valid IPv4, IPv6, or hostname", "error")
+                return
+            self._scanner.configure(
+                target=target, ip_version_mode=ip_ver_mode,
+                timeout=timeout, thread_count=thread_count
+            )
 
         self._is_scanning = True
+        self._seen_device_ids.clear()
+        try:
+            gws = get_default_gateways()
+            if isinstance(gws, dict):
+                self._gateway_ips = {normalize_ip_address(v) for v in gws.values() if v}
+            else:
+                self._gateway_ips = {
+                    normalize_ip_address(gw.get("gateway", ""))
+                    for gw in gws
+                    if isinstance(gw, dict) and gw.get("gateway")
+                }
+        except Exception:
+            self._gateway_ips = set()
         self._scan_btn.setEnabled(False)
         self._stop_btn.setEnabled(True)
         self._progress.setValue(0)
-        self._progress.setVisible(True)
+        self._progress_box.setVisible(True)
         self._table.setRowCount(0)
+        self._view_stack.setCurrentWidget(self._table)
 
         self._scanner.start()
         logger.info("Scan started")
@@ -231,7 +374,16 @@ class DevicesPage(QWidget):
         """Stop the running scan."""
         if self._is_scanning:
             self._scanner.stop()
-            self._status_label.setText("Stopping...")
+            self._status_label.setText("Stopping scan worker threads...")
+
+    def _on_observation_found(self, observation) -> None:
+        """Handle a DiscoveryObservation via DeviceDiscoveryService."""
+        if self._discovery_service is not None:
+            is_gw = normalize_ip_address(observation.ip_address) in self._gateway_ips
+            device, _ = self._discovery_service.process_observation(observation, is_gateway=is_gw)
+            if device.id is not None:
+                self._seen_device_ids.add(device.id)
+            self._add_device_to_table(device)
 
     def _on_device_found(self, device) -> None:
         """Handle a discovered device."""
@@ -242,15 +394,20 @@ class DevicesPage(QWidget):
         """Update progress bar."""
         self._progress.setMaximum(total)
         self._progress.setValue(current)
+        pct = (current / total * 100) if total > 0 else 0
+        self._progress_pct_lbl.setText(f"{pct:.1f}% ({current}/{total})")
 
     def _on_scan_complete(self, devices: list) -> None:
         """Handle scan completion."""
         self._is_scanning = False
         self._scan_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
-        self._progress.setVisible(False)
+        self._progress_box.setVisible(False)
+        if self._discovery_service is not None:
+            self._discovery_service.finalize_scan(self._seen_device_ids)
+        self._load_devices()
         self._status_label.setText(
-            f"Found {len(devices)} device(s) online"
+            f"Scan complete. Discovered {len(devices)} active host(s) on network."
         )
 
     def _on_scan_error(self, error: str) -> None:
@@ -258,7 +415,9 @@ class DevicesPage(QWidget):
         self._is_scanning = False
         self._scan_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
-        self._progress.setVisible(False)
+        self._progress_box.setVisible(False)
+        if self._discovery_service is not None:
+            self._discovery_service.change_service.record_discovery_failure(error)
         self._status_label.setText(f"Error: {error}")
         self.show_toast.emit(error, "error")
 
@@ -267,64 +426,151 @@ class DevicesPage(QWidget):
         self._status_label.setText(status)
 
     def _add_device_to_table(self, device) -> None:
-        """Add a device row to the table."""
+        """Add a device row to the table with color coding and StatusBadge."""
         row = self._table.rowCount()
         self._table.insertRow(row)
 
-        # Status
-        status_item = QTableWidgetItem(
-            "🟢 ONLINE" if device.is_online else "🔴 OFFLINE"
-        )
-        status_item.setTextAlignment(Qt.AlignCenter)
-        self._table.setItem(row, 0, status_item)
+        is_online = device.is_online
 
-        # IP
-        self._table.setItem(row, 1, QTableWidgetItem(device.ip_address))
+        # 0. Status Badge
+        status_label = str(getattr(device, 'status', '') or ("ONLINE" if device.is_online else "OFFLINE")).upper()
+        badge = StatusBadge(status_label)
+        self._table.setCellWidget(row, 0, badge)
 
-        # Hostname
-        self._table.setItem(row, 2, QTableWidgetItem(
-            device.hostname or "N/A"
-        ))
+        # 1. IP Address (monospace + cyan)
+        ip_item = QTableWidgetItem(device.ip_address)
+        ip_item.setData(Qt.UserRole, getattr(device, 'id', None))
+        ip_item.setFont(QFont("Consolas", 11))
+        ip_item.setForeground(QBrush(QColor("#38bdf8")))
+        self._table.setItem(row, 1, ip_item)
 
-        # MAC
-        self._table.setItem(row, 3, QTableWidgetItem(
-            device.mac_address or "N/A"
-        ))
+        # 2. IP Version
+        ip_ver = getattr(device, 'ip_version', 6 if ':' in device.ip_address else 4)
+        ver_item = QTableWidgetItem(f"IPv{ip_ver}")
+        ver_item.setTextAlignment(Qt.AlignCenter)
+        ver_item.setFont(QFont("Consolas", 10, QFont.Bold))
+        ver_item.setForeground(QBrush(QColor("#a855f7" if ip_ver == 6 else "#0ea5e9")))
+        self._table.setItem(row, 2, ver_item)
 
-        # Ping
-        ping_item = QTableWidgetItem(format_ping(device.response_time))
+        # 3. Hostname
+        hostname_item = QTableWidgetItem(device.display_name or device.hostname or "N/A")
+        hostname_item.setForeground(QBrush(QColor("#f1f5f9")))
+        self._table.setItem(row, 3, hostname_item)
+
+        # 4. Device Type
+        type_item = QTableWidgetItem(getattr(device, 'device_type', '') or DeviceType.UNKNOWN.value)
+        type_item.setForeground(QBrush(QColor("#cbd5e1")))
+        self._table.setItem(row, 4, type_item)
+
+        # 5. MAC Address (monospace + muted)
+        mac_item = QTableWidgetItem(device.mac_address or "N/A")
+        mac_item.setFont(QFont("Consolas", 11))
+        mac_item.setForeground(QBrush(QColor("#94a3b8")))
+        self._table.setItem(row, 5, mac_item)
+
+        # 6. Vendor
+        vendor_item = QTableWidgetItem(getattr(device, 'vendor', '') or "Unknown")
+        vendor_item.setForeground(QBrush(QColor("#94a3b8")))
+        self._table.setItem(row, 6, vendor_item)
+
+        # 7. Discovery Method
+        method = getattr(device, 'last_discovery_method', '') or getattr(device, 'discovery_method', '') or "ICMP"
+        method_item = QTableWidgetItem(method)
+        method_item.setForeground(QBrush(QColor("#cbd5e1")))
+        self._table.setItem(row, 7, method_item)
+
+        # 8. Latency / Ping
+        ping_text = format_ping(device.response_time)
+        ping_item = QTableWidgetItem(ping_text)
         ping_item.setTextAlignment(Qt.AlignCenter)
-        self._table.setItem(row, 4, ping_item)
+        ping_item.setFont(QFont("Consolas", 10))
+        try:
+            rt = float(device.response_time) if device.response_time else None
+            if rt is not None:
+                if rt < 50:
+                    ping_item.setForeground(QBrush(QColor("#10b981")))
+                elif rt < 150:
+                    ping_item.setForeground(QBrush(QColor("#f59e0b")))
+                else:
+                    ping_item.setForeground(QBrush(QColor("#ef4444")))
+            else:
+                ping_item.setForeground(QBrush(QColor("#64748b")))
+        except (TypeError, ValueError):
+            ping_item.setForeground(QBrush(QColor("#64748b")))
+        self._table.setItem(row, 8, ping_item)
 
-        # Last Seen
-        self._table.setItem(row, 5, QTableWidgetItem(
-            device.last_seen or "N/A"
-        ))
+        # 9. Last Seen
+        last_seen_item = QTableWidgetItem(device.last_seen or "—")
+        last_seen_item.setForeground(QBrush(QColor("#64748b")))
+        self._table.setItem(row, 9, last_seen_item)
 
     def _load_devices(self) -> None:
         """Load devices from database into table."""
         self._table.setRowCount(0)
         devices = self._device_service.get_all_devices()
+        if not devices:
+            self._view_stack.setCurrentWidget(self._empty_state)
+            self._status_label.setText("0 devices discovered")
+            return
+
+        self._view_stack.setCurrentWidget(self._table)
         for device in devices:
             self._add_device_to_table(device)
-        self._status_label.setText(f"{len(devices)} device(s) in database")
+        self._status_label.setText(f"{len(devices)} device(s) recorded in network cache")
 
-    def _filter_table(self) -> None:
-        """Filter table rows based on search and status filter."""
+    def _open_selected_device_details(self) -> None:
+        """Open DeviceDetailsDialog for the currently selected table row."""
+        if not self._db or not self._device_repo:
+            return
+        row = self._table.currentRow()
+        if row < 0:
+            self.show_toast.emit("Select a device row first.", "warning")
+            return
+        ip_item = self._table.item(row, 1)
+        if not ip_item:
+            return
+        dev_id = ip_item.data(Qt.UserRole)
+        device = self._device_repo.get_by_id(dev_id) if dev_id is not None else self._device_repo.get_by_ip(ip_item.text())
+        if device is None:
+            return
+        dlg = DeviceDetailsDialog(device, self._db, parent=self)
+        dlg.exec()
+        self._load_devices()
+
+    def _filter_table(self, query: str = "") -> None:
+        """Filter table rows based on search, status filter, IP version, and device type."""
         search = self._search_input.text().lower()
         status_filter = self._status_filter.currentText()
+        ver_filter = self._version_filter.currentText()
+        type_filter = self._type_filter.currentText()
 
         for row in range(self._table.rowCount()):
             show = True
 
             # Status filter
-            if status_filter != "All":
-                status_item = self._table.item(row, 0)
-                if status_item:
-                    if status_filter == "Online" and "ONLINE" not in status_item.text():
-                        show = False
-                    elif status_filter == "Offline" and "OFFLINE" not in status_item.text():
-                        show = False
+            if status_filter != "All Statuses":
+                widget = self._table.cellWidget(row, 0)
+                badge_text = widget._label.text() if widget and hasattr(widget, '_label') else ""
+                if status_filter == "Online Only" and badge_text not in ("ONLINE", "REACHABLE", "OBSERVED"):
+                    show = False
+                elif status_filter == "Stale Only" and "STALE" not in badge_text:
+                    show = False
+                elif status_filter == "Offline Only" and badge_text not in ("OFFLINE", "UNREACHABLE"):
+                    show = False
+
+            # IP Version filter
+            if show and ver_filter != "All Versions":
+                ver_item = self._table.item(row, 2)
+                ver_text = ver_item.text() if ver_item else ""
+                if ver_text != ver_filter:
+                    show = False
+
+            # Device Type filter
+            if show and type_filter != "All Types":
+                type_item = self._table.item(row, 4)
+                type_text = type_item.text() if type_item else ""
+                if type_text != type_filter:
+                    show = False
 
             # Text search
             if show and search:
