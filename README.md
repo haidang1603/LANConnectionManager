@@ -95,7 +95,7 @@ A comprehensive desktop application for managing and monitoring Local Area Netwo
 - **Hierarchical Resource Policies**: Connection quotas, file size/bandwidth caps, protocol toggles (Chat, File Send, File Receive, TCP Client, UDP). Priority order: User Override → Group Policy → System Default.
 - **Chat Moderation**: Real-time mute/ban, dynamic client policy notification, server-side message blocking (socket-level enforcement), and sliding window rate limiting.
 - **Application-Level Blocking**: Temporary blocks (auto-expiring) and permanent blocks (persisted in SQLite across restarts); immediate server-side rejection for unauthorized authentication, chat, and file transfers.
-- **Group Management**: Default groups (`Administrators`, `Members`, `Guests`, `Restricted Users`) with preconfigured baseline policies.
+- **Group Management**: Default groups (`Administrators`, `Members`, `Guests`, `Restricted`) with preconfigured baseline policies.
 - **Security Audit Logs**: Tamper-resistant tracking of all administrative events, role alterations, policy overrides, and violation attempts with search and export capabilities.
 
 ### 🎨 Modern UI/UX Redesign & Bilingual Support (Phase 05)
@@ -125,62 +125,88 @@ A comprehensive desktop application for managing and monitoring Local Area Netwo
 
 ## 🏗️ Architecture
 
+**Deployment Model:** Hybrid Desktop Architecture — each workstation runs an independent `LAN Connection Manager` instance with its own local SQLite database (`data/lan_manager.db` in WAL mode) for local monitoring, Dual-Stack discovery, topology, alerts, and logging. Any workstation can act on-demand as a **Host/Server** (`TCPServer :5000`, `UDPManager :5001`, `LANChatServer :5002`, `FileTransferServer :5003`) enforcing member policies, blocks, quotas, and moderation against its local SQLite database, or as a **Client/Peer** connecting directly by `IP:Port`.
+
+**Application Wire Protocols (`network/socket_manager.py`):**
+- **LAN Chat (`:5002`):** Newline-Delimited JSON (`NDJSON`, UTF-8 JSON objects terminated by `\n`, message types: `join`, `message`, `policy_notice`, `error`, `kicked`).
+- **File Transfer (`:5003`):** 4-byte Big-Endian unsigned int header length (`>I`) + UTF-8 JSON metadata (`filename`, `file_size`, `username`) + 8 KB (`8192 bytes`) binary chunk stream with Token-Bucket rate limiting + `OK` / `REJECTED: <reason>` response.
+
 ```
 LANConnectionManager/
 │
-├── main.py                  # Entry point
-├── requirements.txt         # Dependencies
+├── main.py                              # Entry point (init local SQLite, logging, MainWindow)
+├── requirements.txt                     # Dependencies (PySide6, psutil)
 ├── README.md
+├── CHANGELOG.md
 ├── .gitignore
 │
-├── app/                     # Configuration & i18n
-│   ├── config.py            # App settings & defaults
-│   ├── constants.py         # Enums, themes, UI constants
-│   └── i18n.py              # Bilingual English / Vietnamese LanguageManager
+├── app/                                 # Configuration, constants & i18n
+│   ├── config.py                        # Default ports (5000/5001/5002/5003), chunk 8KB, quotas
+│   ├── constants.py                     # Status enums, RBAC permissions, NAV_ITEMS, themes
+│   └── i18n.py                          # Bilingual English / Vietnamese LanguageManager
 │
-├── network/                 # Network layer
-│   ├── scanner.py           # LAN scanner (QThread + ThreadPoolExecutor)
-│   ├── ping.py              # System ping wrapper
-│   ├── socket_manager.py    # TCP Server/Client, UDP, Chat, File Transfer
-│   ├── connection.py        # Active connection monitor (psutil)
-│   ├── traffic_monitor.py   # Real-time traffic stats
-│   └── network_utils.py     # IP/subnet utilities
+├── network/                             # Dual-Stack (IPv4 & IPv6) network layer
+│   ├── scanner.py                       # LANScanner (QThread + ThreadPoolExecutor, ARP/NDP, ICMP/ICMPv6, TCP Probe)
+│   ├── ping.py                          # ICMP/ICMPv6 ping_detailed() & TCP port probing
+│   ├── socket_manager.py                # TCPServer/Client, UDPManager, LANChat, FileTransfer
+│   ├── connection.py                    # Active TCP/UDP connection monitor (psutil)
+│   ├── traffic_monitor.py               # Real-time RX/TX throughput monitor (QThread 1s)
+│   └── network_utils.py                 # Dual-Stack socket helpers, DNS A/AAAA, ARP/NDP Neighbor Cache
 │
-├── database/                # Data layer
-│   ├── database.py          # SQLite manager (thread-safe)
-│   ├── models.py            # Dataclass models
-│   └── repository.py        # CRUD repositories
+├── database/                            # Local persistence layer (SQLite WAL per workstation)
+│   ├── database.py                      # DatabaseManager (Singleton, thread-local connections, migrations)
+│   ├── models.py                        # Dataclass models
+│   └── repository.py                    # CRUD repositories
 │
-├── services/                # Business logic
-│   ├── device_service.py    # Device management
-│   ├── connection_service.py # Connection & transfer management
-│   └── monitoring_service.py # Monitoring orchestration
+├── services/                            # Business logic, discovery, RBAC & resource control (20 services)
+│   ├── device_service.py                # Device persistence & statistics
+│   ├── device_discovery_service.py      # Multi-method discovery observation merging
+│   ├── device_identification_service.py # Offline MAC OUI lookup & device classification
+│   ├── device_history_service.py        # Device state history & stale evaluation
+│   ├── network_change_service.py        # Network change detection
+│   ├── network_event_service.py         # Alert Center event storage & deduplication
+│   ├── network_topology_service.py      # Grounded LAN topology graph builder
+│   ├── connection_service.py            # Active connection & history service
+│   ├── connection_limit_service.py      # Thread-safe global & per-user connection limits
+│   ├── monitoring_service.py            # Monitoring & log orchestration
+│   ├── member_service.py                # Member accounts, PBKDF2-HMAC-SHA256 & sessions
+│   ├── permission_service.py            # Granular service RBAC (ALLOW/DENY, deny-by-default)
+│   ├── resource_policy_service.py       # Hierarchical resource policy engine (USER > ROLE/GROUP > GLOBAL)
+│   ├── transfer_quota_service.py        # Daily/weekly/monthly quotas & path traversal protection
+│   ├── transfer_rate_limit_service.py   # Token-bucket bandwidth throttling
+│   ├── resource_usage_service.py        # Resource usage aggregation & historical reports
+│   ├── resource_alert_service.py        # Resource threshold alerting
+│   ├── chat_moderation_service.py       # Chat mute/ban & sliding-window rate limiting (5 msg / 3s)
+│   ├── block_service.py                 # Temporary & permanent application-level blocking
+│   └── audit_service.py                 # Tamper-resistant administrative audit log
 │
-├── ui/                      # PySide6 UI
-│   ├── main_window.py       # Main window + sidebar + toast
-│   ├── dashboard.py         # Dashboard page
-│   ├── devices_page.py      # Device scanner page
-│   ├── connections_page.py  # Connections (TCP/UDP/Chat/File)
-│   ├── monitor_page.py      # Traffic monitor + charts
-│   ├── logs_page.py         # Log viewer
-│   ├── settings_page.py     # Settings page
-│   └── dialogs/             # Dialog windows
+├── ui/                                  # PySide6 desktop UI
+│   ├── main_window.py, header.py, components.py
+│   ├── dashboard.py, devices_page.py, topology_page.py, alerts_page.py
+│   ├── connections_page.py, utilities_page.py, monitor_page.py
+│   ├── admin_page.py, resource_admin_panel.py, logs_page.py, settings_page.py
+│   ├── dialogs/                         # admin_dialogs.py, device_details_dialog.py
+│   └── themes/                          # tokens.py, icons.py, theme_manager.py
 │
-├── utils/                   # Utilities
-│   ├── logger.py            # Logging setup + in-memory handler
-│   ├── validators.py        # Input validation
-│   └── helpers.py           # Formatting helpers
+├── utils/                               # Helpers, rotating logger & IPv4/IPv6 validators
+│   ├── logger.py, validators.py, helpers.py
 │
-├── data/                    # Auto-created
-│   └── lan_manager.db       # SQLite database
+├── data/                                # Auto-created locally per workstation
+│   └── lan_manager.db                   # Local SQLite database
 │
-├── logs/                    # Auto-created
-│   └── app.log              # Log file
+├── logs/                                # Auto-created
+│   └── app.log                          # Rotating application log
 │
-└── tests/                   # Unit & integration tests
-    ├── test_network.py      # Validator & utility tests
-    ├── test_database.py     # Database CRUD tests
-    └── test_services.py     # Service & TCP/UDP integration tests
+└── tests/                               # 9 unittest suites (131 tests)
+    ├── test_database.py                 # 22 tests: SQLite schema & CRUD repositories
+    ├── test_network.py                  # 32 tests: Validators & network utilities
+    ├── test_dual_stack.py               # 14 tests: IPv4/IPv6 TCP, UDP, Chat, File, Ping, NDP, DNS
+    ├── test_services.py                 #  8 tests: Services & TCP/UDP integration
+    ├── test_lan_admin.py                # 15 tests: RBAC, PBKDF2 auth, moderation, blocking, audit
+    ├── test_phase3.py                   # 11 tests: Multi-method discovery, OUI, history, topology
+    ├── test_phase4.py                   # 10 tests: Connection limits, quotas, token bucket, path safety
+    ├── test_phase5_ui.py                #  9 tests: Design system, ThemeManager, SVG icons, EN/VI i18n
+    └── test_ui_redesign.py              # 10 tests: UI components & page navigation
 ```
 
 ---
