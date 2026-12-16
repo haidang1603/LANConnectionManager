@@ -153,9 +153,13 @@ class ResourceAdminPanel(QWidget):
         layout.setSpacing(10)
 
         top_bar = QHBoxLayout()
-        hdr = QLabel("Resource Management & Access Control")
-        hdr.setStyleSheet("font-size: 15px; font-weight: bold;")
-        top_bar.addWidget(hdr)
+        self._hdr_lbl = QLabel("Resource Management & Access Control")
+        self._hdr_lbl.setStyleSheet("font-size: 15px; font-weight: bold;")
+        top_bar.addWidget(self._hdr_lbl)
+
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
         top_bar.addStretch()
         refresh_btn = QPushButton("Refresh Resource Data")
         refresh_btn.clicked.connect(self.refresh_all)
@@ -169,6 +173,10 @@ class ResourceAdminPanel(QWidget):
         self._sub_tabs.addTab(self._build_policies_tab(), "Resource Policies")
         self._sub_tabs.addTab(self._build_users_tab(), "User Resources")
         layout.addWidget(self._sub_tabs, 1)
+
+    def retranslate(self, _lang: str = "") -> None:
+        if hasattr(self, "_lang_mgr") and hasattr(self, "_hdr_lbl"):
+            pass
 
     @staticmethod
     def _make_table(headers: list[str]) -> QTableWidget:

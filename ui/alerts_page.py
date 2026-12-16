@@ -59,16 +59,20 @@ class AlertsPage(QWidget):
 
         # Header
         top_row = QHBoxLayout()
-        title = QLabel("Network Alerts & Events")
-        title.setObjectName("PageTitle")
-        top_row.addWidget(title)
+        self._page_title_lbl = QLabel("Network Alerts & Events")
+        self._page_title_lbl.setObjectName("sectionTitle")
+        top_row.addWidget(self._page_title_lbl)
         top_row.addStretch()
 
         self._unread_badge = QLabel("0 unread")
-        self._unread_badge.setStyleSheet(
-            "background-color: #1E293B; color: #38BDF8; border-radius: 10px; padding: 4px 10px; font-weight: bold;"
-        )
+        self._unread_badge.setObjectName("statusBadge")
+        self._unread_badge.setProperty("variant", "info")
         top_row.addWidget(self._unread_badge)
+
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
 
         self._mark_read_btn = QPushButton("Mark Selected Read")
         self._mark_read_btn.clicked.connect(self._mark_selected_read)
@@ -153,6 +157,10 @@ class AlertsPage(QWidget):
         self._details_text.setPlaceholderText("Select an event above to inspect details.")
         detail_layout.addWidget(self._details_text)
         layout.addWidget(detail_frame, 1)
+
+    def retranslate(self, _lang: str = "") -> None:
+        if hasattr(self, "_lang_mgr") and hasattr(self, "_page_title_lbl"):
+            self._page_title_lbl.setText(self._lang_mgr.tr_key("alerts.title"))
 
     def refresh(self) -> None:
         sev = self._severity_combo.currentText()

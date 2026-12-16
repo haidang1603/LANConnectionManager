@@ -5,16 +5,19 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
     QPushButton, QTableWidget, QTableWidgetItem,
     QComboBox, QLineEdit, QHeaderView, QAbstractItemView,
-    QFileDialog, QScrollArea, QStackedWidget
+    QFileDialog, QScrollArea, QStackedWidget,
+    QCheckBox, QDateEdit
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QDate, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QBrush
 
+from app.i18n import get_language_manager
 from services.monitoring_service import MonitoringService
 from utils.logger import memory_handler
 from ui.components import (
     StatusBadge, SearchBar, DataTable, EmptyStateWidget, SectionHeader, ConfirmDialog
 )
+from ui.themes import IconName
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +32,10 @@ class LogsPage(QWidget):
         self._mon_service = monitoring_service
         self._last_record_count = 0
 
+        self._lang_mgr = get_language_manager()
         self._setup_ui()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
 
         # Auto-refresh timer
         self._refresh_timer = QTimer(self)
@@ -46,11 +52,11 @@ class LogsPage(QWidget):
         layout.setSpacing(16)
 
         # Header
-        header = SectionHeader(
+        self._page_header = SectionHeader(
             "System Logs & Diagnostic Console",
             "Real-time event logging, socket operations, security moderation, and audit trails"
         )
-        layout.addWidget(header)
+        layout.addWidget(self._page_header)
 
         # Controls Card
         controls_frame = QFrame()
@@ -58,37 +64,58 @@ class LogsPage(QWidget):
         controls_frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         c_layout = QHBoxLayout(controls_frame)
         c_layout.setContentsMargins(16, 12, 16, 12)
-        c_layout.setSpacing(12)
+        c_layout.setSpacing(10)
 
-        lvl_lbl = QLabel("Level:")
-        lvl_lbl.setProperty("role", "muted")
-        lvl_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
-        c_layout.addWidget(lvl_lbl)
+        self._lvl_lbl = QLabel("Level:")
+        self._lvl_lbl.setProperty("role", "muted")
+        self._lvl_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        c_layout.addWidget(self._lvl_lbl)
 
         self._level_filter = QComboBox()
         self._level_filter.addItems(["ALL LEVELS", "DEBUG", "INFO", "WARNING", "ERROR"])
         self._level_filter.currentIndexChanged.connect(self._load_logs)
         c_layout.addWidget(self._level_filter)
 
+        self._module_filter = QComboBox()
+        self._module_filter.addItem("All Users / Modules")
+        self._module_filter.currentIndexChanged.connect(self._load_logs)
+        c_layout.addWidget(self._module_filter)
+
+        self._date_filter_chk = QCheckBox("Date:")
+        self._date_filter_chk.toggled.connect(self._load_logs)
+        c_layout.addWidget(self._date_filter_chk)
+
+        self._date_from = QDateEdit(QDate.currentDate().addDays(-7))
+        self._date_from.setCalendarPopup(True)
+        self._date_from.setDisplayFormat("yyyy-MM-dd")
+        self._date_from.dateChanged.connect(lambda _d: self._load_logs() if self._date_filter_chk.isChecked() else None)
+        c_layout.addWidget(self._date_from)
+
+        self._date_to = QDateEdit(QDate.currentDate())
+        self._date_to.setCalendarPopup(True)
+        self._date_to.setDisplayFormat("yyyy-MM-dd")
+        self._date_to.dateChanged.connect(lambda _d: self._load_logs() if self._date_filter_chk.isChecked() else None)
+        c_layout.addWidget(self._date_to)
+
         self._search_input = SearchBar("Search logs by keyword, source, or message...")
         self._search_input.text_changed.connect(self._filter_logs)
         c_layout.addWidget(self._search_input, 1)
 
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setCursor(Qt.PointingHandCursor)
-        refresh_btn.clicked.connect(self._load_logs)
-        c_layout.addWidget(refresh_btn)
+        self._refresh_btn = QPushButton("Refresh")
+        self._refresh_btn.setCursor(Qt.PointingHandCursor)
+        self._refresh_btn.clicked.connect(self._load_logs)
+        c_layout.addWidget(self._refresh_btn)
 
-        export_btn = QPushButton("Export File")
-        export_btn.setCursor(Qt.PointingHandCursor)
-        export_btn.clicked.connect(self._export_logs)
-        c_layout.addWidget(export_btn)
+        self._export_btn = QPushButton("Export File")
+        self._export_btn.setCursor(Qt.PointingHandCursor)
+        self._export_btn.clicked.connect(self._export_logs)
+        c_layout.addWidget(self._export_btn)
 
-        clear_btn = QPushButton("Clear")
-        clear_btn.setProperty("variant", "danger")
-        clear_btn.setCursor(Qt.PointingHandCursor)
-        clear_btn.clicked.connect(self._clear_logs)
-        c_layout.addWidget(clear_btn)
+        self._clear_btn = QPushButton("Clear")
+        self._clear_btn.setProperty("variant", "danger")
+        self._clear_btn.setCursor(Qt.PointingHandCursor)
+        self._clear_btn.clicked.connect(self._clear_logs)
+        c_layout.addWidget(self._clear_btn)
 
         layout.addWidget(controls_frame)
 
@@ -119,20 +146,72 @@ class LogsPage(QWidget):
         self._empty_state = EmptyStateWidget(
             title="Log Stream Is Empty",
             message="No system logs or diagnostic events have been recorded yet.",
-            icon="📝"
+            icon=IconName.LOGS
         )
         self._view_stack.addWidget(self._empty_state)
 
         layout.addWidget(self._view_stack, 1)
 
+    def _refresh_module_filter(self) -> None:
+        log_repo = getattr(self._mon_service, "log_repo", None)
+        if log_repo is None or not hasattr(log_repo, "get_modules"):
+            return
+        try:
+            current = self._module_filter.currentText()
+            modules = log_repo.get_modules()
+            self._module_filter.blockSignals(True)
+            self._module_filter.clear()
+            self._module_filter.addItem("All Users / Modules")
+            for mod in modules:
+                self._module_filter.addItem(mod)
+            idx = self._module_filter.findText(current)
+            if idx >= 0:
+                self._module_filter.setCurrentIndex(idx)
+            self._module_filter.blockSignals(False)
+        except Exception:
+            pass
+
     def _load_logs(self) -> None:
-        """Load logs from memory handler and database."""
+        """Load logs from database (with module/date filters) and memory handler."""
+        self._refresh_module_filter()
         raw_level = self._level_filter.currentText()
         level = None if "ALL" in raw_level else raw_level
 
+        mod_sel = self._module_filter.currentText() if hasattr(self, "_module_filter") else "All Users / Modules"
+        mod_arg = None if mod_sel.startswith("All") else mod_sel
+        use_date = hasattr(self, "_date_filter_chk") and self._date_filter_chk.isChecked()
+        start_d = self._date_from.date().toString("yyyy-MM-dd") if use_date else None
+        end_d = self._date_to.date().toString("yyyy-MM-dd") if use_date else None
+
+        log_repo = getattr(self._mon_service, "log_repo", None)
+        if (use_date or mod_arg) and log_repo is not None and hasattr(log_repo, "get_filtered"):
+            records = log_repo.get_filtered(
+                level=level,
+                query=self._search_input.text().strip() or None,
+                user_or_module=mod_arg,
+                start_date=start_d,
+                end_date=end_d,
+                limit=500,
+            )
+            self._last_record_count = memory_handler.record_count
+            self._populate_table(records)
+            return
+
         records = memory_handler.get_records(level=level)
+        if not records and log_repo is not None and hasattr(log_repo, "get_filtered"):
+            records = log_repo.get_filtered(level=level, limit=200)
         self._last_record_count = len(records)
         self._populate_table(records)
+
+    def retranslate(self, _lang: str = "") -> None:
+        """Retranslate LogsPage controls for active language."""
+        tr_k = self._lang_mgr.tr_key
+        self._page_header.set_text(tr_k("logs.title"), tr_k("logs.subtitle"))
+        self._lvl_lbl.setText(tr_k("logs.level"))
+        self._refresh_btn.setText(tr_k("logs.refresh"))
+        self._export_btn.setText(tr_k("logs.export"))
+        self._clear_btn.setText(tr_k("logs.clear"))
+        self._search_input._input.setPlaceholderText(tr_k("logs.search_placeholder"))
 
     def _incremental_load(self) -> None:
         """Lightweight check: only re-populate if record count changed."""

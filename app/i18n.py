@@ -109,6 +109,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "devices.stop": "Stop",
         "devices.refresh": "Refresh",
         "devices.ready": "Ready to scan",
+        "devices.allocate": "Allocate Resources",
+        "devices.block": "Block / Unblock",
 
         # Monitor Page
         "monitor.title": "Bandwidth & Throughput Telemetry",
@@ -133,11 +135,28 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "settings.active_theme": "Active Theme:",
         "settings.language": "Language:",
         "settings.db_title": "Database Persistence Engine",
-        "settings.db_sub": "Local SQLite repository path and snapshot backup tools",
+        "settings.db_sub": "Local SQLite repository path and snapshot backup/restore tools",
         "settings.backup_btn": "Create Backup Snapshot",
+        "settings.restore_btn": "Restore Database",
+        "settings.health_btn": "Run Health Check",
         "settings.reset_btn": "Reset Defaults",
         "settings.save_btn": "Save Preferences",
         "settings.saved_toast": "Preferences saved successfully",
+        "settings.tab_general": "General & Appearance",
+        "settings.tab_network": "Network & Scanner",
+        "settings.tab_transfer": "File Transfer & Limits",
+        "settings.tab_system": "Security & System",
+
+        # Alerts / Topology / Utilities / Connections / Admin
+        "alerts.title": "Alert Center & Network Change Events",
+        "topology.title": "Network Topology Map",
+        "utilities.title": "Dual-Stack Network Utilities",
+        "connections.title": "Socket & Connection Manager",
+        "connections.chat_mute": "Mute User",
+        "connections.chat_block": "Block User",
+        "connections.chat_delete": "Delete User",
+        "connections.chat_filter": "Speech Filter Rules",
+        "admin.title": "LAN Administration & Access Control",
 
         # Common
         "common.cancel": "Cancel",
@@ -243,6 +262,8 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "devices.stop": "Dừng",
         "devices.refresh": "Làm mới",
         "devices.ready": "Sẵn sàng quét",
+        "devices.allocate": "Cấp tài nguyên (MB)",
+        "devices.block": "Chặn / Bỏ chặn",
 
         # Monitor Page
         "monitor.title": "Đo lường băng thông & Lưu lượng",
@@ -266,12 +287,29 @@ TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "settings.theme_sub": "Chọn chế độ Sáng/Tối và ngôn ngữ hiển thị (Tiếng Việt / English)",
         "settings.active_theme": "Giao diện:",
         "settings.language": "Ngôn ngữ:",
-        "settings.db_title": "Hệ thống lưu trữ cơ sở dữ liệu",
-        "settings.db_sub": "Đường dẫn SQLite cục bộ và công cụ sao lưu dữ liệu",
+        "settings.db_title": "Hệ thống lưu trữ cơ sở liệu",
+        "settings.db_sub": "Đường dẫn SQLite cục bộ và công cụ sao lưu / khôi phục dữ liệu",
         "settings.backup_btn": "Tạo bản sao lưu",
+        "settings.restore_btn": "Khôi phục dữ liệu",
+        "settings.health_btn": "Kiểm tra hệ thống",
         "settings.reset_btn": "Khôi phục mặc định",
         "settings.save_btn": "Lưu tùy chọn",
         "settings.saved_toast": "Đã lưu tùy chọn thành công",
+        "settings.tab_general": "Chung & Giao diện",
+        "settings.tab_network": "Mạng & Quét thiết bị",
+        "settings.tab_transfer": "Truyền tệp & Hạn mức",
+        "settings.tab_system": "Bảo mật & Hệ thống",
+
+        # Alerts / Topology / Utilities / Connections / Admin
+        "alerts.title": "Trung tâm cảnh báo & Sự kiện mạng",
+        "topology.title": "Bản đồ cấu trúc mạng",
+        "utilities.title": "Tiện ích mạng Dual-Stack",
+        "connections.title": "Quản lý Socket & Kết nối",
+        "connections.chat_mute": "Cấm chat (Mute)",
+        "connections.chat_block": "Chặn tài khoản",
+        "connections.chat_delete": "Xóa người dùng",
+        "connections.chat_filter": "Lọc phát ngôn",
+        "admin.title": "Quản trị LAN & Phân quyền",
 
         # Common
         "common.cancel": "Hủy",

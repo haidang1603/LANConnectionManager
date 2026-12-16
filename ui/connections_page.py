@@ -1,13 +1,16 @@
 """Connections page with tabs for active connections, TCP, UDP, Chat, File Transfer."""
+from typing import Optional
+from collections import deque
 import logging
 import os
+import time
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
     QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QTabWidget, QTextEdit, QHeaderView, QComboBox,
     QSpinBox, QAbstractItemView, QFileDialog, QProgressBar,
-    QScrollArea, QSplitter
+    QScrollArea, QSplitter, QCheckBox, QListWidget, QListWidgetItem
 )
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QBrush
@@ -38,6 +41,13 @@ class ConnectionsPage(QWidget):
         self._conn_service = connection_service
         self._mon_service = monitoring_service
         self.db = db
+
+        self._conn_first_seen: dict[tuple, float] = {}
+        self._file_queue: deque[str] = deque()
+        self._current_send_file: str = ""
+        self._active_transfers: int = 0
+        self._current_actor_name: str = "admin"
+        self._current_actor_id: Optional[int] = None
 
         # Network components
         self._tcp_server = TCPServer()
@@ -76,6 +86,40 @@ class ConnectionsPage(QWidget):
 
         self._setup_ui()
         self._connect_signals()
+        self._load_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        """Load persisted chat history, chat history toggle, and transfer table."""
+        if not self.db:
+            return
+        try:
+            from database.repository import ChatRepository, SettingsRepository
+            save_hist = str(SettingsRepository(self.db).get("chat_save_history", "true")).lower() in ("1", "true", "yes")
+            self._chat_save_history_chk.setChecked(save_hist)
+            self._chat_server.set_save_history(save_hist)
+            if save_hist:
+                msgs = ChatRepository(self.db).get_recent(30)
+                for m in msgs:
+                    color = "#3fb950" if m.is_sent else "#58a6ff"
+                    self._chat_display.append(
+                        f"<b style='color:{color}'>[{m.timestamp}] {m.username}:</b> {m.message}"
+                    )
+        except Exception:
+            pass
+        self._refresh_transfer_table()
+
+    def get_service_statuses(self) -> dict[str, bool]:
+        """Return live running state for core socket services."""
+        return {
+            "TCP Server": bool(self._tcp_server.is_running),
+            "UDP Listener": bool(self._udp_manager.is_running),
+            "LAN Chat": bool(self._chat_server.isRunning() or self._chat_client.is_connected),
+            "File Receiver": bool(self._file_server.isRunning()),
+        }
+
+    def active_transfer_count(self) -> int:
+        """Return count of currently active or queued file transfers."""
+        return int(self._active_transfers) + len(self._file_queue)
 
     def _setup_ui(self) -> None:
         """Build connections page with tabs."""
@@ -83,23 +127,28 @@ class ConnectionsPage(QWidget):
         layout.setContentsMargins(24, 0, 24, 24)
         layout.setSpacing(12)
 
-        title = QLabel("Connections")
-        title.setObjectName("page_title")
-        layout.addWidget(title)
+        self._page_title_lbl = QLabel("Connections")
+        self._page_title_lbl.setObjectName("page_title")
+        layout.addWidget(self._page_title_lbl)
 
         subtitle = QLabel("tcp.monitor | udp.monitor | chat | file.transfer")
         subtitle.setObjectName("page_subtitle")
         layout.addWidget(subtitle)
 
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
+
         # Tab widget
-        tabs = QTabWidget()
-        tabs.addTab(self._create_active_tab(), "📡 Active")
-        tabs.addTab(self._create_tcp_server_tab(), "🖥️ TCP Server")
-        tabs.addTab(self._create_tcp_client_tab(), "💻 TCP Client")
-        tabs.addTab(self._create_udp_tab(), "📡 UDP")
-        tabs.addTab(self._create_chat_tab(), "💬 Chat")
-        tabs.addTab(self._create_file_tab(), "📁 File Transfer")
-        layout.addWidget(tabs, 1)
+        self._tabs = QTabWidget()
+        self._tabs.addTab(self._create_active_tab(), "Active")
+        self._tabs.addTab(self._create_tcp_server_tab(), "TCP Server")
+        self._tabs.addTab(self._create_tcp_client_tab(), "TCP Client")
+        self._tabs.addTab(self._create_udp_tab(), "UDP")
+        self._tabs.addTab(self._create_chat_tab(), "LAN Chat")
+        self._tabs.addTab(self._create_file_tab(), "File Transfer")
+        layout.addWidget(self._tabs, 1)
 
     # ─── Tab 1: Active Connections ───────────────────────────────
 
@@ -112,7 +161,7 @@ class ConnectionsPage(QWidget):
         # Controls
         controls = QHBoxLayout()
 
-        refresh_btn = QPushButton("🔄 Refresh")
+        refresh_btn = QPushButton("Refresh")
         refresh_btn.clicked.connect(self._refresh_active)
         controls.addWidget(refresh_btn)
 
@@ -122,7 +171,7 @@ class ConnectionsPage(QWidget):
         controls.addWidget(self._conn_filter)
 
         self._conn_search = QLineEdit()
-        self._conn_search.setPlaceholderText("🔍 Search...")
+        self._conn_search.setPlaceholderText("Search connections...")
         self._conn_search.textChanged.connect(self._filter_connections)
         controls.addWidget(self._conn_search)
 
@@ -135,14 +184,14 @@ class ConnectionsPage(QWidget):
         self._conn_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._conn_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._conn_table.setSortingEnabled(True)
-        self._conn_table.setColumnCount(8)
+        self._conn_table.setColumnCount(9)
         self._conn_table.setHorizontalHeaderLabels([
             "Local Address", "Local Port", "Remote Address", "Remote Port",
-            "Protocol", "State", "PID", "Process"
+            "Protocol", "State", "PID", "Process", "Duration"
         ])
 
         header = self._conn_table.horizontalHeader()
-        for i in range(8):
+        for i in range(9):
             header.setSectionResizeMode(
                 i, QHeaderView.Stretch if i in (0, 2, 7) else QHeaderView.ResizeToContents
             )
@@ -270,7 +319,7 @@ class ConnectionsPage(QWidget):
         self._client_status = QLabel("⬛ Disconnected")
         conn_row.addWidget(self._client_status)
 
-        self._connect_btn = QPushButton("🔗 Connect")
+        self._connect_btn = QPushButton("Connect")
         self._connect_btn.clicked.connect(self._toggle_tcp_client)
         conn_row.addWidget(self._connect_btn)
 
@@ -393,7 +442,8 @@ class ConnectionsPage(QWidget):
         self._chat_ip_ver = self._create_ip_version_combo()
         config_row.addWidget(self._chat_ip_ver)
 
-        self._chat_server_btn = QPushButton("▶️ Host Chat")
+        self._chat_server_btn = QPushButton("Host Chat")
+        self._chat_server_btn.setProperty("variant", "primary")
         self._chat_server_btn.clicked.connect(self._toggle_chat_server)
         config_row.addWidget(self._chat_server_btn)
 
@@ -403,22 +453,68 @@ class ConnectionsPage(QWidget):
         self._chat_server_ip.setMaximumWidth(170)
         config_row.addWidget(self._chat_server_ip)
 
-        self._chat_connect_btn = QPushButton("🔗 Join Chat")
+        self._chat_connect_btn = QPushButton("Join Chat")
         self._chat_connect_btn.clicked.connect(self._toggle_chat_client)
         config_row.addWidget(self._chat_connect_btn)
+
+        self._chat_save_history_chk = QCheckBox("Save History")
+        self._chat_save_history_chk.setChecked(True)
+        self._chat_save_history_chk.toggled.connect(self._on_chat_save_history_toggled)
+        config_row.addWidget(self._chat_save_history_chk)
 
         self._chat_status = QLabel("")
         config_row.addWidget(self._chat_status)
         config_row.addStretch()
         layout.addLayout(config_row)
 
-        # Chat messages area
+        # Splitter: Online Users list (left) + Messages area (right)
+        chat_split = QSplitter(Qt.Orientation.Horizontal)
+
+        users_panel = QFrame()
+        users_panel.setObjectName("card")
+        users_layout = QVBoxLayout(users_panel)
+        users_layout.setContentsMargins(10, 10, 10, 10)
+        users_hdr = QLabel("Online Users (0)")
+        users_hdr.setStyleSheet("font-weight: 700; font-size: 12px;")
+        self._chat_users_hdr = users_hdr
+        users_layout.addWidget(users_hdr)
+        self._chat_users_list = QListWidget()
+        self._chat_users_list.setMinimumWidth(160)
+        users_layout.addWidget(self._chat_users_list, 1)
+
+        mod_lbl = QLabel("Speech Moderation")
+        mod_lbl.setProperty("role", "muted")
+        mod_lbl.setStyleSheet("font-size: 11px; font-weight: 700; margin-top: 4px;")
+        users_layout.addWidget(mod_lbl)
+
+        self._chat_mute_btn = QPushButton("Mute User")
+        self._chat_mute_btn.clicked.connect(lambda: self._moderate_selected_chat_user("MUTE"))
+        users_layout.addWidget(self._chat_mute_btn)
+
+        self._chat_block_btn = QPushButton("Block User")
+        self._chat_block_btn.setProperty("variant", "danger")
+        self._chat_block_btn.clicked.connect(lambda: self._moderate_selected_chat_user("BLOCK"))
+        users_layout.addWidget(self._chat_block_btn)
+
+        self._chat_delete_btn = QPushButton("Delete User")
+        self._chat_delete_btn.setProperty("variant", "danger")
+        self._chat_delete_btn.clicked.connect(lambda: self._moderate_selected_chat_user("DELETE"))
+        users_layout.addWidget(self._chat_delete_btn)
+
+        self._chat_filter_btn = QPushButton("Speech Filter Rules")
+        self._chat_filter_btn.clicked.connect(self._open_speech_filter_dialog)
+        users_layout.addWidget(self._chat_filter_btn)
+
+        chat_split.addWidget(users_panel)
+
         self._chat_display = QTextEdit()
         self._chat_display.setReadOnly(True)
-        layout.addWidget(self._chat_display, 1)
+        chat_split.addWidget(self._chat_display)
+        chat_split.setSizes([200, 620])
+        layout.addWidget(chat_split, 1)
 
         # Chat restriction warning banner
-        self._chat_warning_label = QLabel("⚠️ You are currently muted/banned from sending messages.")
+        self._chat_warning_label = QLabel("️ You are currently muted/banned from sending messages.")
         self._chat_warning_label.setStyleSheet(
             "background-color: #3b1111; color: #ff6b6b; border: 1px solid #ff3333; padding: 8px; border-radius: 4px; font-weight: bold;"
         )
@@ -453,7 +549,7 @@ class ConnectionsPage(QWidget):
         recv_frame = QFrame()
         recv_frame.setObjectName("card")
         rl = QVBoxLayout(recv_frame)
-        rl.addWidget(QLabel("📥 Receive Files"))
+        rl.addWidget(QLabel("Receive Files (SHA-256 Verified)"))
 
         recv_row = QHBoxLayout()
         recv_row.addWidget(QLabel("Port:"))
@@ -467,10 +563,11 @@ class ConnectionsPage(QWidget):
         self._file_ip_ver = self._create_ip_version_combo()
         recv_row.addWidget(self._file_ip_ver)
 
-        self._file_recv_status = QLabel("⬛ Not listening")
+        self._file_recv_status = QLabel("Not listening")
         recv_row.addWidget(self._file_recv_status)
 
-        self._file_recv_btn = QPushButton("▶️ Start Receiving")
+        self._file_recv_btn = QPushButton("Start Receiving")
+        self._file_recv_btn.setProperty("variant", "primary")
         self._file_recv_btn.clicked.connect(self._toggle_file_server)
         recv_row.addWidget(self._file_recv_btn)
         recv_row.addStretch()
@@ -486,7 +583,7 @@ class ConnectionsPage(QWidget):
         send_frame = QFrame()
         send_frame.setObjectName("card")
         sl = QVBoxLayout(send_frame)
-        sl.addWidget(QLabel("📤 Send File"))
+        sl.addWidget(QLabel("Send Files (Queue, Pause/Resume, SHA-256 Integrity)"))
 
         target_row = QHBoxLayout()
         target_row.addWidget(QLabel("Target Host/IP:"))
@@ -511,18 +608,30 @@ class ConnectionsPage(QWidget):
 
         file_row = QHBoxLayout()
         self._file_path_input = QLineEdit()
-        self._file_path_input.setPlaceholderText("Select a file...")
+        self._file_path_input.setPlaceholderText("Select one or more files...")
         self._file_path_input.setReadOnly(True)
         file_row.addWidget(self._file_path_input)
 
-        browse_btn = QPushButton("Browse")
+        browse_btn = QPushButton("Browse Files")
         browse_btn.setObjectName("secondary_button")
         browse_btn.clicked.connect(self._browse_file)
         file_row.addWidget(browse_btn)
 
-        self._file_send_btn = QPushButton("📤 Send")
+        self._file_send_btn = QPushButton("Send / Enqueue")
+        self._file_send_btn.setProperty("variant", "primary")
         self._file_send_btn.clicked.connect(self._send_file)
         file_row.addWidget(self._file_send_btn)
+
+        self._file_pause_btn = QPushButton("Pause")
+        self._file_pause_btn.setEnabled(False)
+        self._file_pause_btn.clicked.connect(self._toggle_pause_transfer)
+        file_row.addWidget(self._file_pause_btn)
+
+        self._file_cancel_btn = QPushButton("Cancel")
+        self._file_cancel_btn.setProperty("variant", "danger")
+        self._file_cancel_btn.setEnabled(False)
+        self._file_cancel_btn.clicked.connect(self._cancel_transfer)
+        file_row.addWidget(self._file_cancel_btn)
         sl.addLayout(file_row)
 
         self._file_send_progress = QProgressBar()
@@ -534,10 +643,18 @@ class ConnectionsPage(QWidget):
 
         layout.addWidget(send_frame)
 
-        # Transfer log
+        # Queue / Transfer History table + Log splitter
+        from ui.components import ModernTable
+        split_file = QSplitter(Qt.Orientation.Vertical)
+        self._transfer_table = ModernTable(["File Name", "Direction", "Size", "Peer", "Status"])
+        self._transfer_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        split_file.addWidget(self._transfer_table)
+
         self._file_log = QTextEdit()
         self._file_log.setReadOnly(True)
-        layout.addWidget(self._file_log, 1)
+        split_file.addWidget(self._file_log)
+        split_file.setSizes([160, 120])
+        layout.addWidget(split_file, 1)
 
         return widget
 
@@ -585,12 +702,14 @@ class ConnectionsPage(QWidget):
         self._chat_server.chat_message.connect(self._on_chat_message_server)
         self._chat_server.user_joined.connect(self._on_chat_user_joined)
         self._chat_server.user_left.connect(self._on_chat_user_left)
+        self._chat_server.users_updated.connect(self._update_chat_users)
         self._chat_server.chat_error.connect(self._on_chat_error)
         self._chat_server.user_restricted.connect(self._on_server_user_restricted)
 
         self._chat_client.connected.connect(self._on_chat_client_connected)
         self._chat_client.disconnected.connect(self._on_chat_client_disconnected)
         self._chat_client.chat_message.connect(self._on_chat_message_client)
+        self._chat_client.users_updated.connect(self._update_chat_users)
         self._chat_client.chat_error.connect(self._on_chat_error)
         self._chat_client.policy_updated.connect(self._on_chat_policy_updated)
 
@@ -624,9 +743,21 @@ class ConnectionsPage(QWidget):
         mono_font.setFamilies(["JetBrains Mono", "Cascadia Code", "Consolas"])
         mono_font.setPointSize(11)
 
+        now_mono = time.monotonic()
+        active_keys = set()
+
         for conn in connections:
             row = self._conn_table.rowCount()
             self._conn_table.insertRow(row)
+
+            key = (conn.protocol, conn.local_address, conn.local_port, conn.remote_address, conn.remote_port, conn.pid)
+            active_keys.add(key)
+            if key not in self._conn_first_seen:
+                self._conn_first_seen[key] = now_mono
+            elapsed_s = int(max(0, now_mono - self._conn_first_seen[key]))
+            h, rem = divmod(elapsed_s, 3600)
+            m, s = divmod(rem, 60)
+            dur_str = f"{h:02d}:{m:02d}:{s:02d}"
 
             # Local Address (monospace + cyan)
             local_addr_item = QTableWidgetItem(conn.local_address)
@@ -670,6 +801,12 @@ class ConnectionsPage(QWidget):
             # Process name
             self._conn_table.setItem(row, 7, QTableWidgetItem(conn.process_name))
 
+            # Duration
+            dur_item = QTableWidgetItem(dur_str)
+            dur_item.setFont(mono_font)
+            self._conn_table.setItem(row, 8, dur_item)
+
+        self._conn_first_seen = {k: v for k, v in self._conn_first_seen.items() if k in active_keys}
         self._conn_table.setSortingEnabled(True)
 
     def _filter_connections(self) -> None:
@@ -696,7 +833,7 @@ class ConnectionsPage(QWidget):
             self._tcp_server.start()
 
     def _on_server_started(self, port: int) -> None:
-        self._server_status.setText(f"🟢 Running on port {port}")
+        self._server_status.setText(f"Running on port {port}")
         self._start_server_btn.setText("⬛ Stop Server")
         self._start_server_btn.setObjectName("danger_button")
         self._start_server_btn.style().unpolish(self._start_server_btn)
@@ -717,7 +854,7 @@ class ConnectionsPage(QWidget):
         self._server_log.append(f"[{get_timestamp()}] Server stopped")
 
     def _on_server_error(self, error: str) -> None:
-        self._server_status.setText("🔴 Error")
+        self._server_status.setText("Error")
         self._server_log.append(f"[{get_timestamp()}] ERROR: {error}")
         self.show_toast.emit(error, "error")
 
@@ -764,8 +901,8 @@ class ConnectionsPage(QWidget):
             self._tcp_client.start()
 
     def _on_client_connected_to_server(self, addr: str) -> None:
-        self._client_status.setText(f"🟢 Connected to {addr}")
-        self._connect_btn.setText("🔌 Disconnect")
+        self._client_status.setText(f"Connected to {addr}")
+        self._connect_btn.setText("Disconnect")
         self._connect_btn.setObjectName("danger_button")
         self._connect_btn.style().unpolish(self._connect_btn)
         self._connect_btn.style().polish(self._connect_btn)
@@ -775,7 +912,7 @@ class ConnectionsPage(QWidget):
 
     def _on_client_disconnected_from_server(self) -> None:
         self._client_status.setText("⬛ Disconnected")
-        self._connect_btn.setText("🔗 Connect")
+        self._connect_btn.setText("Connect")
         self._connect_btn.setObjectName("")
         self._connect_btn.style().unpolish(self._connect_btn)
         self._connect_btn.style().polish(self._connect_btn)
@@ -809,7 +946,7 @@ class ConnectionsPage(QWidget):
             self._udp_manager.start()
 
     def _on_udp_started(self, port: int) -> None:
-        self._udp_status.setText(f"🟢 Listening on port {port}")
+        self._udp_status.setText(f"Listening on port {port}")
         self._udp_listen_btn.setText("⬛ Stop")
         self._udp_listen_btn.setObjectName("danger_button")
         self._udp_listen_btn.style().unpolish(self._udp_listen_btn)
@@ -879,7 +1016,7 @@ class ConnectionsPage(QWidget):
         ips = get_local_ips()
         v4_ep = format_ip_port(ips['ipv4'], port)
         v6_ep = format_ip_port(ips['ipv6'], port) if ips.get('ipv6') else ""
-        self._chat_status.setText(f"🟢 Hosting on {v4_ep}")
+        self._chat_status.setText(f"Hosting on {v4_ep}")
         self._chat_server_btn.setText("⬛ Stop Host")
         self._chat_input.setEnabled(True)
         self._chat_send_btn.setEnabled(True)
@@ -905,15 +1042,139 @@ class ConnectionsPage(QWidget):
             f"<b style='color:#8b949e'>{username}</b> ({ip}) has left"
         )
 
+    def _on_chat_save_history_toggled(self, enabled: bool) -> None:
+        self._chat_server.set_save_history(enabled)
+        if self.db:
+            try:
+                from database.repository import SettingsRepository
+                SettingsRepository(self.db).set("chat_save_history", "true" if enabled else "false", "notifications")
+            except Exception:
+                pass
+
+    def _update_chat_users(self, users: list) -> None:
+        """Update online chat user list widget."""
+        if not hasattr(self, "_chat_users_list"):
+            return
+        self._chat_users_list.clear()
+        for u in users or []:
+            uname = u.get("username", "Unknown")
+            ip = u.get("ip", "")
+            status = u.get("status", "ONLINE")
+            item = QListWidgetItem(f"[{status}] {uname} ({ip})" if ip else f"[{status}] {uname}")
+            item.setData(Qt.ItemDataRole.UserRole, uname)
+            self._chat_users_list.addItem(item)
+        self._chat_users_hdr.setText(f"Online Users ({len(users or [])})")
+
+    def set_current_user(self, member) -> None:
+        """Bind current signed-in member for actor tracking and chat moderation controls."""
+        if member is None:
+            return
+        self._current_actor_name = getattr(member, "username", "admin") or "admin"
+        self._current_actor_id = getattr(member, "id", None)
+        is_mod = getattr(member, "role_id", 2) == 1
+        for btn in (
+            getattr(self, "_chat_mute_btn", None),
+            getattr(self, "_chat_block_btn", None),
+            getattr(self, "_chat_delete_btn", None),
+            getattr(self, "_chat_filter_btn", None),
+        ):
+            if btn is not None:
+                btn.setVisible(is_mod)
+
+    def _selected_chat_username(self) -> Optional[str]:
+        item = self._chat_users_list.currentItem() if hasattr(self, "_chat_users_list") else None
+        if item is None:
+            return None
+        uname = item.data(Qt.ItemDataRole.UserRole)
+        return str(uname).strip() if uname else None
+
+    def _moderate_selected_chat_user(self, action: str) -> None:
+        """Mute, block, or delete the selected online chat user for inappropriate speech."""
+        if not hasattr(self, "_chat_mod_service") or self._chat_mod_service is None:
+            self.show_toast.emit("Moderation service unavailable without database.", "warning")
+            return
+        target = self._selected_chat_username()
+        if not target:
+            self.show_toast.emit("Select an online user from the list first.", "warning")
+            return
+
+        from ui.components import ConfirmationDialog
+        verb = {"MUTE": "Mute", "BLOCK": "Block", "DELETE": "Delete"}.get(action, action)
+        dlg = ConfirmationDialog(
+            f"{verb} User for Inappropriate Speech",
+            f"Apply '{action}' to '{target}' for inappropriate speech in LAN Chat?",
+            confirm_label=verb,
+            danger=(action in ("BLOCK", "DELETE")),
+            parent=self,
+        )
+        if dlg.exec():
+            ok, msg = self._chat_mod_service.moderate_inappropriate_speech(
+                actor_name=self._current_actor_name,
+                target_username=target,
+                action=action,
+                reason="Inappropriate speech in LAN Chat",
+                actor_member_id=self._current_actor_id,
+                chat_server=self._chat_server,
+            )
+            self.show_toast.emit(msg, "success" if ok else "error")
+
+    def _open_speech_filter_dialog(self) -> None:
+        """Configure forbidden keywords and automatic speech moderation policy."""
+        if not hasattr(self, "_chat_mod_service") or self._chat_mod_service is None:
+            return
+        from PySide6.QtWidgets import QDialog, QFormLayout, QTextEdit
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Chat Speech Filter & Auto-Moderation")
+        dlg.setMinimumWidth(440)
+        d_layout = QVBoxLayout(dlg)
+        form = QFormLayout()
+
+        words_edit = QTextEdit(", ".join(self._chat_mod_service.get_forbidden_words()))
+        words_edit.setMaximumHeight(90)
+        form.addRow("Forbidden Keywords\n(comma-separated):", words_edit)
+
+        action_combo = QComboBox()
+        action_combo.addItems(["WARN", "MUTE", "BLOCK"])
+        cur_act = self._chat_mod_service.get_auto_mod_action()
+        idx = action_combo.findText(cur_act)
+        if idx >= 0:
+            action_combo.setCurrentIndex(idx)
+        form.addRow("Auto-Moderation Action:", action_combo)
+        d_layout.addLayout(form)
+
+        row = QHBoxLayout()
+        row.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(dlg.reject)
+        row.addWidget(cancel_btn)
+        save_btn = QPushButton("Save Filter")
+        save_btn.setProperty("variant", "primary")
+        save_btn.clicked.connect(dlg.accept)
+        row.addWidget(save_btn)
+        d_layout.addLayout(row)
+
+        if dlg.exec():
+            raw = words_edit.toPlainText()
+            words = [w.strip() for w in raw.split(",") if w.strip()]
+            ok1, msg1 = self._chat_mod_service.set_forbidden_words(
+                self._current_actor_name, words, actor_member_id=self._current_actor_id
+            )
+            ok2, msg2 = self._chat_mod_service.set_auto_mod_action(
+                self._current_actor_name, action_combo.currentText(), actor_member_id=self._current_actor_id
+            )
+            self.show_toast.emit(msg1 if ok1 and ok2 else (msg1 if not ok1 else msg2), "success" if (ok1 and ok2) else "error")
+
     def _on_chat_message_server(self, username: str, msg: str,
                                  ip: str, timestamp: str) -> None:
         self._chat_display.append(
             f"<b style='color:#58a6ff'>[{timestamp}] {username}:</b> {msg}"
         )
+        if hasattr(self, "_tabs") and self._tabs.currentIndex() != 4 and username != "System":
+            self.show_toast.emit(f"New message from {username}: {msg[:40]}", "info")
 
     def _on_chat_client_connected(self) -> None:
-        self._chat_status.setText("🟢 Connected")
-        self._chat_connect_btn.setText("🔌 Leave")
+        self._chat_status.setText("Connected")
+        self._chat_connect_btn.setText("Leave")
         self._chat_input.setEnabled(True)
         self._chat_send_btn.setEnabled(True)
         self._chat_display.append(
@@ -922,9 +1183,10 @@ class ConnectionsPage(QWidget):
 
     def _on_chat_client_disconnected(self) -> None:
         self._chat_status.setText("")
-        self._chat_connect_btn.setText("🔗 Join Chat")
+        self._chat_connect_btn.setText("Join Chat")
         self._chat_input.setEnabled(False)
         self._chat_send_btn.setEnabled(False)
+        self._update_chat_users([])
         self._chat_display.append(
             "<b style='color:#8b949e'>System:</b> Disconnected from chat"
         )
@@ -934,6 +1196,17 @@ class ConnectionsPage(QWidget):
         self._chat_display.append(
             f"<b style='color:#58a6ff'>[{timestamp}] {username}:</b> {msg}"
         )
+        if self.db and self._chat_save_history_chk.isChecked():
+            try:
+                from database.models import ChatMessage
+                from database.repository import ChatRepository
+                ChatRepository(self.db).add(ChatMessage(
+                    username=username, message=msg, ip_address="", timestamp=timestamp, is_sent=False
+                ))
+            except Exception:
+                pass
+        if hasattr(self, "_tabs") and self._tabs.currentIndex() != 4 and username != "System":
+            self.show_toast.emit(f"New message from {username}: {msg[:40]}", "info")
 
     def _on_chat_error(self, error: str) -> None:
         self._chat_display.append(
@@ -948,21 +1221,28 @@ class ConnectionsPage(QWidget):
         username = self._chat_username.text().strip() or "User"
 
         # If hosting, broadcast
+        sent_ok = False
+        ts_short = get_timestamp().split(' ')[1]
         if self._chat_server.isRunning():
             self._chat_server.broadcast_message(username, msg)
-            self._chat_display.append(
-                f"<b style='color:#3fb950'>[{get_timestamp().split(' ')[1]}] "
-                f"{username} (You):</b> {msg}"
-            )
-            self._chat_input.clear()
-        # If client, send
+            sent_ok = True
         elif self._chat_client.is_connected:
-            if self._chat_client.send_chat_message(msg):
-                self._chat_display.append(
-                    f"<b style='color:#3fb950'>[{get_timestamp().split(' ')[1]}] "
-                    f"{username} (You):</b> {msg}"
-                )
-                self._chat_input.clear()
+            sent_ok = self._chat_client.send_chat_message(msg)
+
+        if sent_ok:
+            self._chat_display.append(
+                f"<b style='color:#3fb950'>[{ts_short}] {username} (You):</b> {msg}"
+            )
+            if self.db and self._chat_save_history_chk.isChecked():
+                try:
+                    from database.models import ChatMessage
+                    from database.repository import ChatRepository
+                    ChatRepository(self.db).add(ChatMessage(
+                        username=username, message=msg, ip_address="", timestamp=ts_short, is_sent=True
+                    ))
+                except Exception:
+                    pass
+            self._chat_input.clear()
 
     # ─── File Transfer Logic ─────────────────────────────────────
 
@@ -977,7 +1257,7 @@ class ConnectionsPage(QWidget):
 
     def _on_file_server_ready(self, port: int) -> None:
         ips = get_local_ips()
-        self._file_recv_status.setText(f"🟢 Listening on {format_ip_port(ips['ipv4'], port)}")
+        self._file_recv_status.setText(f"Listening on {format_ip_port(ips['ipv4'], port)}")
         self._file_recv_btn.setText("⬛ Stop")
         self._file_log.append(f"[{get_timestamp()}] File receiver ready on port {port}")
 
@@ -987,6 +1267,7 @@ class ConnectionsPage(QWidget):
         self._file_recv_progress.setVisible(False)
 
     def _on_file_recv_started(self, filename: str, size: int, sender: str) -> None:
+        self._active_transfers += 1
         self._file_recv_progress.setVisible(True)
         self._file_recv_progress.setMaximum(size)
         self._file_recv_progress.setValue(0)
@@ -1000,32 +1281,39 @@ class ConnectionsPage(QWidget):
         self._file_recv_progress.setValue(received)
 
     def _on_file_recv_complete(self, filename: str, path: str) -> None:
+        self._active_transfers = max(0, self._active_transfers - 1)
         self._file_recv_progress.setVisible(False)
         self._file_log.append(
-            f"[{get_timestamp()}] ✅ File received: {filename} -> {path}"
+            f"[{get_timestamp()}] File received & SHA-256 verified: {filename} -> {path}"
         )
         self.show_toast.emit(f"File received: {filename}", "success")
+        self._refresh_transfer_table()
 
     def _browse_file(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Select File to Send")
-        if path:
-            self._file_path_input.setText(path)
+        paths, _ = QFileDialog.getOpenFileNames(self, "Select File(s) to Send")
+        if paths:
+            for p in paths:
+                if p not in self._file_queue:
+                    self._file_queue.append(p)
+            self._file_path_input.setText("; ".join(os.path.basename(p) for p in self._file_queue) if len(self._file_queue) > 1 else paths[0])
+            self._refresh_transfer_table()
 
-    def _send_file(self) -> None:
+    def _start_next_queued_transfer(self) -> None:
+        """Pop next file from queue and send it."""
+        if not self._file_queue or self._file_client.isRunning():
+            return
         ip = self._file_target_ip.text().strip()
         port = self._file_target_port.value()
-        path = self._file_path_input.text().strip()
         sender_username = self._file_sender_user.text().strip() if hasattr(self, '_file_sender_user') else ""
         ip_ver = self._ip_ver_value(self._file_ip_ver)
 
-        if not validate_ip_or_hostname(ip):
-            self.show_toast.emit("Invalid target IPv4, IPv6, or hostname", "error")
-            return
-        if not path or not os.path.isfile(path):
-            self.show_toast.emit("Please select a valid file", "error")
+        path = self._file_queue.popleft()
+        self._current_send_file = path
+        if not os.path.isfile(path):
+            self.show_toast.emit(f"Missing queued file: {path}", "error")
+            self._refresh_transfer_table()
             return
 
-        # Pre-validate policy locally if policy service is available
         if hasattr(self, '_policy_service') and self._policy_service and hasattr(self, '_member_service') and self._member_service:
             member = self._member_service.get_member_by_username(sender_username)
             if member:
@@ -1033,23 +1321,98 @@ class ConnectionsPage(QWidget):
                 allowed, pol_err = self._policy_service.validate_file_send(member.id, file_size)
                 if not allowed:
                     self.show_toast.emit(f"Policy restriction: {pol_err}", "warning")
-                    self._file_log.append(f"[{get_timestamp()}] ⚠️ Policy blocked file send: {pol_err}")
+                    self._file_log.append(f"[{get_timestamp()}] Policy blocked file send: {pol_err}")
+                    self._refresh_transfer_table()
                     return
 
         self._file_client.configure(
             ip, port, path, sender_username=sender_username, ip_version=ip_ver
         )
-        # Wait for previous transfer thread to finish if still running
-        if self._file_client.isRunning():
-            self._file_client.wait(2000)
+        self._file_pause_btn.setEnabled(True)
+        self._file_pause_btn.setText("Pause")
+        self._file_cancel_btn.setEnabled(True)
         self._file_client.start()
+        self._refresh_transfer_table()
+
+    def _send_file(self) -> None:
+        ip = self._file_target_ip.text().strip()
+        if not validate_ip_or_hostname(ip):
+            self.show_toast.emit("Invalid target IPv4, IPv6, or hostname", "error")
+            return
+
+        path_txt = self._file_path_input.text().strip()
+        if not self._file_queue and path_txt and os.path.isfile(path_txt):
+            self._file_queue.append(path_txt)
+
+        if not self._file_queue:
+            self.show_toast.emit("Please select one or more valid files", "error")
+            return
+
+        if self._file_client.isRunning():
+            self.show_toast.emit(f"Queued {len(self._file_queue)} file(s) behind active transfer", "info")
+            self._refresh_transfer_table()
+            return
+
+        self._start_next_queued_transfer()
+
+    def _toggle_pause_transfer(self) -> None:
+        if not self._file_client.isRunning():
+            return
+        if self._file_client.is_paused:
+            self._file_client.resume()
+            self._file_pause_btn.setText("Pause")
+            self._file_log.append(f"[{get_timestamp()}] Resumed transfer")
+        else:
+            self._file_client.pause()
+            self._file_pause_btn.setText("Resume")
+            self._file_log.append(f"[{get_timestamp()}] Paused transfer")
+
+    def _cancel_transfer(self) -> None:
+        self._file_queue.clear()
+        if self._file_client.isRunning():
+            self._file_client.cancel()
+        self._file_pause_btn.setEnabled(False)
+        self._file_cancel_btn.setEnabled(False)
+        self._refresh_transfer_table()
+
+    def _refresh_transfer_table(self) -> None:
+        """Populate transfer table with active queue + persisted DB history."""
+        if not hasattr(self, "_transfer_table"):
+            return
+        self._transfer_table.setRowCount(0)
+        for q_path in list(self._file_queue):
+            r = self._transfer_table.rowCount()
+            self._transfer_table.insertRow(r)
+            size_b = os.path.getsize(q_path) if os.path.isfile(q_path) else 0
+            self._transfer_table.setItem(r, 0, QTableWidgetItem(os.path.basename(q_path)))
+            self._transfer_table.setItem(r, 1, QTableWidgetItem("SEND"))
+            self._transfer_table.setItem(r, 2, QTableWidgetItem(format_bytes(size_b)))
+            self._transfer_table.setItem(r, 3, QTableWidgetItem(self._file_target_ip.text().strip() or "-"))
+            from ui.components import StatusBadge
+            self._transfer_table.setCellWidget(r, 4, StatusBadge("QUEUED", "TIME_WAIT"))
+
+        if self.db:
+            try:
+                from database.repository import TransferRepository
+                from ui.components import StatusBadge
+                for item in TransferRepository(self.db).get_all(limit=30):
+                    r = self._transfer_table.rowCount()
+                    self._transfer_table.insertRow(r)
+                    self._transfer_table.setItem(r, 0, QTableWidgetItem(item.filename))
+                    self._transfer_table.setItem(r, 1, QTableWidgetItem(item.direction))
+                    self._transfer_table.setItem(r, 2, QTableWidgetItem(format_bytes(item.file_size)))
+                    self._transfer_table.setItem(r, 3, QTableWidgetItem(item.peer_address or "-"))
+                    st = (item.status or "COMPLETED").upper()
+                    self._transfer_table.setCellWidget(r, 4, StatusBadge(st, st))
+            except Exception:
+                pass
 
     def set_chat_restricted(self, restricted: bool, reason: str = "") -> None:
         """Update chat widget state according to moderation status."""
         if restricted:
             self._chat_input.setEnabled(False)
             self._chat_send_btn.setEnabled(False)
-            self._chat_warning_label.setText(f"⚠️ Chat Restricted: {reason or 'You are muted by an administrator'}")
+            self._chat_warning_label.setText(f"️ Chat Restricted: {reason or 'You are muted by an administrator'}")
             self._chat_warning_label.setVisible(True)
         else:
             if self._chat_server.isRunning() or self._chat_client.is_connected:
@@ -1068,6 +1431,7 @@ class ConnectionsPage(QWidget):
         self._chat_display.append(f"<b style='color:#ff3333'>[Moderation]:</b> Restricted {username}: {reason}")
 
     def _on_file_send_started(self, filename: str, size: int) -> None:
+        self._active_transfers += 1
         self._file_send_progress.setVisible(True)
         self._file_send_progress.setMaximum(size)
         self._file_send_progress.setValue(0)
@@ -1080,23 +1444,59 @@ class ConnectionsPage(QWidget):
         self._file_send_progress.setValue(sent)
 
     def _on_file_send_complete(self, filename: str) -> None:
+        self._active_transfers = max(0, self._active_transfers - 1)
         self._file_send_progress.setVisible(False)
         self._file_speed_label.setText("")
+        self._file_pause_btn.setEnabled(False)
+        self._file_pause_btn.setText("Pause")
+        self._file_cancel_btn.setEnabled(False)
         self._file_log.append(
-            f"[{get_timestamp()}] ✅ File sent: {filename}"
+            f"[{get_timestamp()}] File sent & SHA-256 verified: {filename}"
         )
+        if self.db and self._current_send_file and os.path.isfile(self._current_send_file):
+            try:
+                from database.models import FileTransfer
+                from database.repository import TransferRepository
+                sz = os.path.getsize(self._current_send_file)
+                TransferRepository(self.db).add(FileTransfer(
+                    filename=filename,
+                    file_size=sz,
+                    direction="SEND",
+                    peer_address=self._file_target_ip.text().strip(),
+                    status="COMPLETED",
+                    bytes_transferred=sz,
+                ))
+            except Exception:
+                pass
         self.show_toast.emit(f"File sent: {filename}", "success")
+        self._refresh_transfer_table()
+        if self._file_queue:
+            QTimer.singleShot(150, self._start_next_queued_transfer)
 
     def _on_file_speed(self, speed: float) -> None:
         self._file_speed_label.setText(f"Speed: {format_speed(speed)}")
 
     def _on_file_error(self, error: str) -> None:
+        self._active_transfers = max(0, self._active_transfers - 1)
         self._file_send_progress.setVisible(False)
         self._file_recv_progress.setVisible(False)
-        self._file_log.append(f"[{get_timestamp()}] ❌ {error}")
+        self._file_pause_btn.setEnabled(False)
+        self._file_cancel_btn.setEnabled(False)
+        self._file_log.append(f"[{get_timestamp()}] ERROR: {error}")
         self.show_toast.emit(error, "error")
+        self._refresh_transfer_table()
 
     # ─── Refresh / Cleanup ───────────────────────────────────────
+
+    def retranslate(self, _lang: str = "") -> None:
+        if hasattr(self, "_lang_mgr") and hasattr(self, "_page_title_lbl"):
+            tr_k = self._lang_mgr.tr_key
+            self._page_title_lbl.setText(tr_k("connections.title"))
+            if hasattr(self, "_chat_mute_btn"):
+                self._chat_mute_btn.setText(tr_k("connections.chat_mute"))
+                self._chat_block_btn.setText(tr_k("connections.chat_block"))
+                self._chat_delete_btn.setText(tr_k("connections.chat_delete"))
+                self._chat_filter_btn.setText(tr_k("connections.chat_filter"))
 
     def refresh(self) -> None:
         """Refresh active connections."""

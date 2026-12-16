@@ -23,8 +23,10 @@ from services.device_service import DeviceService
 from services.monitoring_service import MonitoringService
 from network.traffic_monitor import TrafficMonitor
 from utils.helpers import format_bytes, format_speed, get_timestamp
-from ui.dashboard import StatCard
-from ui.dialogs.admin_dialogs import AddMemberDialog, BlockMemberDialog, PolicyEditDialog
+from ui.components import ConfirmationDialog, StatCard
+from ui.dialogs.admin_dialogs import (
+    AddMemberDialog, BlockMemberDialog, EditMemberDialog, PolicyEditDialog
+)
 from ui.resource_admin_panel import ResourceAdminPanel
 
 logger = logging.getLogger(__name__)
@@ -72,9 +74,9 @@ class AdminPage(QWidget):
         layout.setSpacing(12)
 
         # Header
-        title = QLabel("LAN Administrator")
-        title.setObjectName("page_title")
-        layout.addWidget(title)
+        self._page_title_lbl = QLabel("LAN Administrator")
+        self._page_title_lbl.setObjectName("page_title")
+        layout.addWidget(self._page_title_lbl)
 
         subtitle = QLabel("Central management | Member control | Resource quotas | Chat moderation | Audit trails")
         subtitle.setObjectName("page_subtitle")
@@ -82,15 +84,24 @@ class AdminPage(QWidget):
 
         # Tabs
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._create_dashboard_tab(), "📊 Admin Dashboard")
-        self.tabs.addTab(self._create_members_tab(), "👥 Member Management")
-        self.tabs.addTab(self._create_resource_policies_tab(), "⚙️ Resource Allocation")
-        self.tabs.addTab(self._create_group_policies_tab(), "🏷️ Group Policies")
+        self.tabs.addTab(self._create_dashboard_tab(), "Admin Dashboard")
+        self.tabs.addTab(self._create_members_tab(), "Member Management")
+        self.tabs.addTab(self._create_resource_policies_tab(), "Resource Allocation")
+        self.tabs.addTab(self._create_group_policies_tab(), "Group Policies")
         self.resource_admin_panel = ResourceAdminPanel(self.db, actor_name=self._current_admin_user)
-        self.tabs.addTab(self.resource_admin_panel, "🔐 Resource & Access Control")
-        self.tabs.addTab(self._create_audit_logs_tab(), "📜 Audit Logs")
+        self.tabs.addTab(self.resource_admin_panel, "Resource & Access Control")
+        self.tabs.addTab(self._create_audit_logs_tab(), "Audit Logs")
 
         layout.addWidget(self.tabs, 1)
+
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
+
+    def retranslate(self, _lang: str = "") -> None:
+        if hasattr(self, "_lang_mgr") and hasattr(self, "_page_title_lbl"):
+            self._page_title_lbl.setText(self._lang_mgr.tr_key("admin.title"))
 
     # ─── TAB 1: Admin Dashboard ──────────────────────────────────────────
 
@@ -130,7 +141,7 @@ class AdminPage(QWidget):
 
         rec_header.addStretch()
 
-        refresh_dash_btn = QPushButton("🔄 Refresh Dashboard")
+        refresh_dash_btn = QPushButton("Refresh Dashboard")
         refresh_dash_btn.clicked.connect(self._refresh_dashboard_data)
         rec_header.addWidget(refresh_dash_btn)
 
@@ -162,41 +173,55 @@ class AdminPage(QWidget):
         # Controls & Filters
         controls = QHBoxLayout()
 
-        add_member_btn = QPushButton("➕ Add Member")
+        add_member_btn = QPushButton("Add Member")
         add_member_btn.setObjectName("primary_button")
         add_member_btn.clicked.connect(self._on_add_member)
         controls.addWidget(add_member_btn)
 
-        role_btn = QPushButton("👑 Change Role")
+        edit_btn = QPushButton("Edit User")
+        edit_btn.clicked.connect(self._on_edit_member)
+        controls.addWidget(edit_btn)
+
+        self.disable_btn = QPushButton("Disable / Enable")
+        self.disable_btn.clicked.connect(self._on_toggle_disable_member)
+        controls.addWidget(self.disable_btn)
+
+        delete_btn = QPushButton("Delete User")
+        delete_btn.setProperty("variant", "danger")
+        delete_btn.clicked.connect(self._on_delete_member)
+        controls.addWidget(delete_btn)
+
+        role_btn = QPushButton("Change Role")
         role_btn.clicked.connect(self._on_change_role)
         controls.addWidget(role_btn)
 
-        self.mute_btn = QPushButton("🔇 Mute / Unmute Chat")
+        self.mute_btn = QPushButton("Mute / Unmute Chat")
         self.mute_btn.clicked.connect(self._on_toggle_chat_mute)
         controls.addWidget(self.mute_btn)
 
-        self.block_btn = QPushButton("🚫 Block / Unblock")
+        self.block_btn = QPushButton("Block / Unblock")
         self.block_btn.setObjectName("danger_button")
+        self.block_btn.setProperty("variant", "danger")
         self.block_btn.clicked.connect(self._on_block_unblock)
         controls.addWidget(self.block_btn)
 
-        policy_btn = QPushButton("⚙️ Edit Policy")
+        policy_btn = QPushButton("Edit Policy")
         policy_btn.clicked.connect(self._on_edit_member_policy)
         controls.addWidget(policy_btn)
 
         controls.addStretch()
 
         self.member_filter_status = QComboBox()
-        self.member_filter_status.addItems(["All Status", "ONLINE", "OFFLINE", "BLOCKED"])
+        self.member_filter_status.addItems(["All Status", "ONLINE", "OFFLINE", "BLOCKED", "DISABLED"])
         self.member_filter_status.currentIndexChanged.connect(self._refresh_members_table)
         controls.addWidget(self.member_filter_status)
 
         self.member_search = QLineEdit()
-        self.member_search.setPlaceholderText("🔍 Search member/IP...")
+        self.member_search.setPlaceholderText("Search member/IP...")
         self.member_search.textChanged.connect(self._refresh_members_table)
         controls.addWidget(self.member_search)
 
-        refresh_btn = QPushButton("🔄")
+        refresh_btn = QPushButton("Refresh")
         refresh_btn.setToolTip("Refresh member list")
         refresh_btn.clicked.connect(self._refresh_members_table)
         controls.addWidget(refresh_btn)
@@ -238,7 +263,7 @@ class AdminPage(QWidget):
         self.pol_member_combo.currentIndexChanged.connect(self._on_policy_member_selected)
         sel_row.addWidget(self.pol_member_combo, 1)
 
-        reload_pol_btn = QPushButton("🔄 Reload")
+        reload_pol_btn = QPushButton("Reload")
         reload_pol_btn.clicked.connect(self._load_selected_member_policy)
         sel_row.addWidget(reload_pol_btn)
 
@@ -301,13 +326,13 @@ class AdminPage(QWidget):
         # Action Buttons
         btn_layout = QHBoxLayout()
 
-        reset_def_btn = QPushButton("🔄 Reset to Group Default")
+        reset_def_btn = QPushButton("Reset to Group Default")
         reset_def_btn.clicked.connect(self._on_reset_member_policy)
         btn_layout.addWidget(reset_def_btn)
 
         btn_layout.addStretch()
 
-        save_pol_btn = QPushButton("💾 Save & Apply Policy")
+        save_pol_btn = QPushButton("Save & Apply Policy")
         save_pol_btn.setObjectName("primary_button")
         save_pol_btn.clicked.connect(self._on_save_member_policy)
         btn_layout.addWidget(save_pol_btn)
@@ -390,7 +415,7 @@ class AdminPage(QWidget):
         btn_row = QHBoxLayout()
         btn_row.addStretch()
 
-        save_grp_btn = QPushButton("💾 Save Group Policy")
+        save_grp_btn = QPushButton("Save Group Policy")
         save_grp_btn.setObjectName("primary_button")
         save_grp_btn.clicked.connect(self._on_save_group_policy)
         btn_row.addWidget(save_grp_btn)
@@ -423,15 +448,15 @@ class AdminPage(QWidget):
         controls.addWidget(self.audit_action_filter)
 
         self.audit_search = QLineEdit()
-        self.audit_search.setPlaceholderText("🔍 Search actor, target, reason...")
+        self.audit_search.setPlaceholderText("Search actor, target, reason...")
         self.audit_search.textChanged.connect(self._refresh_audit_logs_table)
         controls.addWidget(self.audit_search)
 
-        refresh_audit_btn = QPushButton("🔄 Refresh Logs")
+        refresh_audit_btn = QPushButton("Refresh Logs")
         refresh_audit_btn.clicked.connect(self._refresh_audit_logs_table)
         controls.addWidget(refresh_audit_btn)
 
-        export_audit_btn = QPushButton("💾 Export to File")
+        export_audit_btn = QPushButton("Export to File")
         export_audit_btn.clicked.connect(self._on_export_audit_logs)
         controls.addWidget(export_audit_btn)
 
@@ -637,6 +662,70 @@ class AdminPage(QWidget):
             else:
                 self.show_toast.emit(msg, "error")
 
+    def _on_edit_member(self) -> None:
+        member = self._get_selected_member()
+        if not member:
+            return
+        dlg = EditMemberDialog(member, parent=self)
+        if dlg.exec():
+            data = dlg.get_data()
+            ok, msg = self.member_service.edit_member(
+                actor_name=self._current_admin_user,
+                member_id=member.id,
+                display_name=data["display_name"],
+                new_password=data["new_password"] or None,
+                status=data["status"],
+            )
+            self.show_toast.emit(msg, "success" if ok else "error")
+            if ok:
+                self._refresh_members_table()
+                self._refresh_dashboard_data()
+
+    def _on_toggle_disable_member(self) -> None:
+        member = self._get_selected_member()
+        if not member:
+            return
+        is_disabled = (member.status or "").upper() == "DISABLED"
+        target_action = "Enable" if is_disabled else "Disable"
+        dlg = ConfirmationDialog(
+            f"{target_action} Member Account",
+            f"Are you sure you want to {target_action.lower()} '{member.username}'?",
+            confirm_label=target_action,
+            danger=not is_disabled,
+            parent=self,
+        )
+        if dlg.exec():
+            ok, msg = self.member_service.set_member_disabled(
+                actor_name=self._current_admin_user,
+                member_id=member.id,
+                disabled=not is_disabled,
+            )
+            self.show_toast.emit(msg, "success" if ok else "error")
+            if ok:
+                self._refresh_members_table()
+                self._refresh_dashboard_data()
+
+    def _on_delete_member(self) -> None:
+        member = self._get_selected_member()
+        if not member:
+            return
+        dlg = ConfirmationDialog(
+            "Delete Member Account",
+            f"Permanently delete member '{member.username}'? This cannot be undone.",
+            confirm_label="Delete",
+            danger=True,
+            parent=self,
+        )
+        if dlg.exec():
+            ok, msg = self.member_service.delete_member(
+                actor_name=self._current_admin_user,
+                member_id=member.id,
+            )
+            self.show_toast.emit(msg, "success" if ok else "error")
+            if ok:
+                self._refresh_members_table()
+                self._refresh_dashboard_data()
+
     def _on_change_role(self) -> None:
         member = self._get_selected_member()
         if not member:
@@ -758,10 +847,10 @@ class AdminPage(QWidget):
         eff_pol = self.policy_service.get_effective_policy(member_id)
 
         if custom_pol:
-            self.pol_origin_label.setText("Effective Policy Source: 🔧 Custom Member Override")
+            self.pol_origin_label.setText("Effective Policy Source: Custom Member Override")
             self.pol_origin_label.setStyleSheet("color: #00d4ff; font-weight: bold;")
         else:
-            self.pol_origin_label.setText(f"Effective Policy Source: 🏷️ Group Default ({eff_pol.updated_by})")
+            self.pol_origin_label.setText(f"Effective Policy Source: ️ Group Default ({eff_pol.updated_by})")
             self.pol_origin_label.setStyleSheet("color: #00ff88; font-weight: bold;")
 
         self.pol_max_conns.setValue(eff_pol.max_connections)

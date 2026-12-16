@@ -1,6 +1,7 @@
 """TCP Server/Client and UDP Manager with Qt signals for thread-safe UI."""
 import socket
 import json
+import hashlib
 import threading
 import struct
 import os
@@ -18,6 +19,18 @@ from network.network_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _compute_file_sha256(file_path: str) -> str:
+    """Compute SHA-256 hex digest of a file in streaming 64KB chunks."""
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 # ─── TCP Server ──────────────────────────────────────────────────────
@@ -611,13 +624,18 @@ class FileTransferServer(QThread):
         self._quota_service = None
         self._rate_limit_service = None
         self._permission_service = None
+        self._transfer_repo = None
+        self._device_resource_service = None
 
     def attach_services(self, db, policy_service=None, block_service=None,
                         audit_service=None, member_service=None,
                         conn_limit_service=None, quota_service=None,
-                        rate_limit_service=None, permission_service=None) -> None:
+                        rate_limit_service=None, permission_service=None,
+                        device_resource_service=None) -> None:
         """Attach database services for policy, quota, rate-limit, and access enforcement."""
         from services.resource_policy_service import ResourcePolicyService
+        from database.repository import TransferRepository
+        self._transfer_repo = TransferRepository(db)
         from services.block_service import BlockManagementService
         from services.audit_service import AuditService
         from services.member_service import MemberService
@@ -625,6 +643,7 @@ class FileTransferServer(QThread):
         from services.transfer_quota_service import TransferQuotaService
         from services.transfer_rate_limit_service import TransferRateLimitService
         from services.permission_service import PermissionService
+        from services.device_resource_service import DeviceResourceService
         self._audit_service = audit_service or AuditService(db)
         self._policy_service = policy_service or ResourcePolicyService(db, self._audit_service)
         self._block_service = block_service or BlockManagementService(db, self._audit_service)
@@ -633,6 +652,7 @@ class FileTransferServer(QThread):
         self._quota_service = quota_service or TransferQuotaService(db, policy_service=self._policy_service)
         self._rate_limit_service = rate_limit_service or TransferRateLimitService()
         self._permission_service = permission_service or PermissionService(db, self._audit_service)
+        self._device_resource_service = device_resource_service or DeviceResourceService(db, self._audit_service)
 
     def configure(self, port: int = 5003, save_dir: str = "",
                   chunk_size: int = 8192, host: str = "",
@@ -691,6 +711,22 @@ class FileTransferServer(QThread):
                     pass
             self.server_stopped.emit()
 
+    @staticmethod
+    def _send_rejection(client_socket: socket.socket, reason: str) -> None:
+        """Send REJECTED reason, signal write-EOF, and briefly drain incoming bytes to avoid RST on Windows."""
+        try:
+            client_socket.sendall(f"REJECTED: {reason}".encode("utf-8"))
+            client_socket.shutdown(socket.SHUT_WR)
+            client_socket.settimeout(0.15)
+            drained = 0
+            while drained < 262144:
+                chunk = client_socket.recv(8192)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+
     def _receive_file(self, client_socket: socket.socket, sender: str) -> None:
         """Receive a file from a client.
 
@@ -705,7 +741,16 @@ class FileTransferServer(QThread):
         save_path: Optional[str] = None
         transfer_completed = False
         try:
-            client_socket.settimeout(30.0)
+            client_socket.settimeout(120.0)
+            try:
+                remote_ip = str(client_socket.getpeername()[0])
+            except OSError:
+                remote_ip = ""
+
+            if self._block_service and remote_ip and self._block_service.is_device_blocked(remote_ip):
+                self._send_rejection(client_socket, "Device IP is blocked by administrator")
+                self.transfer_error.emit(f"File transfer from {sender} rejected: Device IP {remote_ip} is blocked")
+                return
 
             # Read header length (4 bytes, big-endian)
             header_len_data = self._recv_exact(client_socket, 4)
@@ -722,14 +767,14 @@ class FileTransferServer(QThread):
             raw_filename = header.get('filename', '')
             file_size = int(header.get('file_size', 0))
             username = header.get('username', '')
+            expected_sha256 = str(header.get('sha256', '') or '').strip().lower()
 
             from services.transfer_quota_service import validate_safe_destination_path
             path_ok, path_msg, safe_dest = validate_safe_destination_path(
                 self._save_dir, raw_filename, allow_overwrite=False
             )
             if not path_ok or safe_dest is None:
-                err_msg = f"REJECTED: {path_msg}"
-                client_socket.sendall(err_msg.encode('utf-8'))
+                self._send_rejection(client_socket, path_msg)
                 self.transfer_error.emit(f"File transfer from {sender} rejected: {path_msg}")
                 return
 
@@ -745,8 +790,10 @@ class FileTransferServer(QThread):
                 if member:
                     member_id = member.id
                     if self._block_service and self._block_service.is_blocked(member.id):
-                        err_msg = "REJECTED: Access blocked: You are restricted from transferring files."
-                        client_socket.sendall(err_msg.encode('utf-8'))
+                        self._send_rejection(
+                            client_socket,
+                            "Access blocked: You are restricted from transferring files.",
+                        )
                         self.transfer_error.emit(f"File transfer from {sender} blocked: Member {username} is blocked.")
                         if self._audit_service:
                             self._audit_service.log_event(
@@ -763,15 +810,14 @@ class FileTransferServer(QThread):
                             member.id, "file.upload", action="FILE_UPLOAD", resource=filename
                         )
                         if not perm_ok:
-                            client_socket.sendall(f"REJECTED: {perm_msg}".encode('utf-8'))
+                            self._send_rejection(client_socket, perm_msg)
                             self.transfer_error.emit(f"File transfer from {sender} rejected: {perm_msg}")
                             return
 
                     if self._policy_service:
                         allowed, pol_msg = self._policy_service.validate_file_send(member.id, file_size)
                         if not allowed:
-                            err_msg = f"REJECTED: {pol_msg}"
-                            client_socket.sendall(err_msg.encode('utf-8'))
+                            self._send_rejection(client_socket, pol_msg)
                             self.transfer_error.emit(f"File transfer from {sender} rejected: {pol_msg}")
                             if self._audit_service:
                                 self._audit_service.log_event(
@@ -791,9 +837,20 @@ class FileTransferServer(QThread):
                             member.id, "UPLOAD", file_size
                         )
                         if not q_ok:
-                            client_socket.sendall(f"REJECTED: {q_msg}".encode('utf-8'))
+                            self._send_rejection(client_socket, q_msg)
                             self.transfer_error.emit(f"File transfer from {sender} rejected: {q_msg}")
                             return
+
+            if self._device_resource_service and remote_ip:
+                dev_ok, dev_msg, dev_rate_bps = self._device_resource_service.validate_device_transfer(
+                    remote_ip, file_size
+                )
+                if not dev_ok:
+                    self._send_rejection(client_socket, dev_msg)
+                    self.transfer_error.emit(f"File transfer from {sender} rejected: {dev_msg}")
+                    return
+                if dev_rate_bps > 0 and (user_rate_bps == 0 or dev_rate_bps < user_rate_bps):
+                    user_rate_bps = dev_rate_bps
 
             if self._conn_limit_service:
                 c_ok, c_msg, session_key = self._conn_limit_service.acquire_session(
@@ -804,7 +861,7 @@ class FileTransferServer(QThread):
                     remote_address=sender,
                 )
                 if not c_ok:
-                    client_socket.sendall(f"REJECTED: {c_msg}".encode('utf-8'))
+                    self._send_rejection(client_socket, c_msg)
                     self.transfer_error.emit(f"File transfer from {sender} rejected: {c_msg}")
                     return
 
@@ -820,9 +877,10 @@ class FileTransferServer(QThread):
             logger.info("Receiving file: %s (%d bytes) from %s",
                          filename, file_size, sender)
 
-            # Receive file data with actual byte verification & rate limiting
+            # Receive file data with actual byte verification, SHA-256 integrity, & rate limiting
             bytes_received = 0
             start_ts = time.monotonic()
+            sha256_hasher = hashlib.sha256()
             with open(save_path, 'wb') as f:
                 while bytes_received < file_size:
                     remaining = file_size - bytes_received
@@ -840,10 +898,19 @@ class FileTransferServer(QThread):
                             user_rate_bps=user_rate_bps,
                         )
                     f.write(data)
+                    sha256_hasher.update(data)
                     bytes_received += len(data)
                     if self._quota_service and member_id is not None:
                         self._quota_service.record_transferred_bytes(member_id, "UPLOAD", len(data))
+                    if self._device_resource_service and remote_ip:
+                        self._device_resource_service.record_device_usage(remote_ip, len(data))
                     self.transfer_progress.emit(bytes_received, file_size)
+
+            actual_sha256 = sha256_hasher.hexdigest().lower()
+            if expected_sha256 and actual_sha256 != expected_sha256:
+                raise ValueError(
+                    f"File integrity check (SHA-256) failed: expected {expected_sha256[:12]}..., got {actual_sha256[:12]}..."
+                )
 
             elapsed = max(0.001, time.monotonic() - start_ts)
             avg_bps = bytes_received / elapsed
@@ -851,13 +918,26 @@ class FileTransferServer(QThread):
                 self._quota_service.finish_transfer_log(
                     usage_log_id, bytes_received, "COMPLETED", peak_speed_bps=avg_bps, avg_speed_bps=avg_bps
                 )
+            if self._transfer_repo is not None:
+                try:
+                    from database.models import FileTransfer
+                    self._transfer_repo.add(FileTransfer(
+                        filename=filename,
+                        file_size=bytes_received,
+                        direction="RECEIVE",
+                        peer_address=sender,
+                        status="COMPLETED",
+                        bytes_transferred=bytes_received,
+                    ))
+                except Exception:
+                    pass
 
             # Send acknowledgment
             client_socket.sendall(b"OK")
             transfer_completed = True
 
             self.transfer_complete.emit(filename, save_path)
-            logger.info("File received: %s -> %s", filename, save_path)
+            logger.info("File received: %s -> %s (sha256=%s)", filename, save_path, actual_sha256[:12])
 
         except Exception as e:
             if self._quota_service and usage_log_id is not None:
@@ -869,6 +949,10 @@ class FileTransferServer(QThread):
                     os.remove(save_path)
                 except OSError:
                     pass
+            try:
+                client_socket.sendall(f"REJECTED: {e}".encode("utf-8"))
+            except OSError:
+                pass
             self.transfer_error.emit(f"File receive error: {str(e)}")
             logger.error("File receive error: %s", e)
         finally:
@@ -919,6 +1003,9 @@ class FileTransferClient(QThread):
         self._sender_username: str = ""
         self._ip_version: str = "auto"
         self._cancelled: bool = False
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+        self._override_sha256: Optional[str] = None
 
     def configure(self, target_ip: str, target_port: int,
                   file_path: str, chunk_size: int = 8192,
@@ -931,10 +1018,25 @@ class FileTransferClient(QThread):
         self._sender_username = sender_username
         self._ip_version = ip_version or "auto"
         self._cancelled = False
+        self._pause_event.set()
+        self._override_sha256 = None
+
+    @property
+    def is_paused(self) -> bool:
+        return not self._pause_event.is_set()
+
+    def pause(self) -> None:
+        """Pause active transfer."""
+        self._pause_event.clear()
+
+    def resume(self) -> None:
+        """Resume paused transfer."""
+        self._pause_event.set()
 
     def cancel(self) -> None:
         """Cancel the transfer."""
         self._cancelled = True
+        self._pause_event.set()
 
     def run(self) -> None:
         """Send the file."""
@@ -946,6 +1048,7 @@ class FileTransferClient(QThread):
 
             filename = os.path.basename(self._file_path)
             file_size = os.path.getsize(self._file_path)
+            file_sha256 = self._override_sha256 or _compute_file_sha256(self._file_path)
 
             # Connect (Dual-Stack)
             sock = connect_dual_stack(
@@ -960,13 +1063,14 @@ class FileTransferClient(QThread):
                 'filename': filename,
                 'file_size': file_size,
                 'username': self._sender_username,
+                'sha256': file_sha256,
             }).encode('utf-8')
             sock.sendall(struct.pack('>I', len(header)))
             sock.sendall(header)
 
             self.transfer_started.emit(filename, file_size)
-            logger.info("Sending file: %s (%d bytes) to %s:%d",
-                         filename, file_size, self._target_ip, self._target_port)
+            logger.info("Sending file: %s (%d bytes, sha256=%s) to %s:%d",
+                         filename, file_size, file_sha256[:12], self._target_ip, self._target_port)
 
             # Send file data
             bytes_sent = 0
@@ -975,6 +1079,12 @@ class FileTransferClient(QThread):
 
             with open(self._file_path, 'rb') as f:
                 while bytes_sent < file_size:
+                    while not self._pause_event.is_set():
+                        if self._cancelled:
+                            self.transfer_error.emit("Transfer cancelled")
+                            return
+                        time.sleep(0.05)
+
                     if self._cancelled:
                         self.transfer_error.emit("Transfer cancelled")
                         return
@@ -982,7 +1092,21 @@ class FileTransferClient(QThread):
                     data = f.read(self._chunk_size)
                     if not data:
                         break
-                    sock.sendall(data)
+                    try:
+                        sock.sendall(data)
+                    except (ConnectionResetError, BrokenPipeError, OSError) as send_err:
+                        try:
+                            sock.settimeout(1.0)
+                            ack = sock.recv(1024)
+                            if ack:
+                                err_msg = ack.decode('utf-8', errors='replace')
+                                if err_msg.startswith("REJECTED:"):
+                                    err_msg = err_msg[9:].strip()
+                                self.transfer_error.emit(f"Transfer rejected: {err_msg}")
+                                return
+                        except OSError:
+                            pass
+                        raise send_err
                     bytes_sent += len(data)
                     self.transfer_progress.emit(bytes_sent, file_size)
 
@@ -1043,6 +1167,7 @@ class LANChatServer(QThread):
     chat_message = Signal(str, str, str, str)
     user_joined = Signal(str, str)
     user_left = Signal(str, str)
+    users_updated = Signal(list)
     server_started = Signal(int)
     server_stopped = Signal()
     chat_error = Signal(str)
@@ -1061,18 +1186,50 @@ class LANChatServer(QThread):
         self._moderation_service = None
         self._block_service = None
         self._audit_service = None
+        self._chat_repo = None
+        self._device_resource_service = None
+        self._save_history: bool = True
+
+    def set_save_history(self, enabled: bool) -> None:
+        self._save_history = bool(enabled)
 
     def attach_services(self, db, member_service=None, moderation_service=None,
-                        block_service=None, audit_service=None) -> None:
+                        block_service=None, audit_service=None,
+                        device_resource_service=None) -> None:
         """Attach database services for authentication, moderation, and block enforcement."""
         from services.member_service import MemberService
         from services.chat_moderation_service import ChatModerationService
         from services.block_service import BlockManagementService
         from services.audit_service import AuditService
+        from services.device_resource_service import DeviceResourceService
+        from database.repository import ChatRepository
         self._audit_service = audit_service or AuditService(db)
         self._member_service = member_service or MemberService(db, self._audit_service)
         self._moderation_service = moderation_service or ChatModerationService(db, self._audit_service)
         self._block_service = block_service or BlockManagementService(db, self._audit_service)
+        self._device_resource_service = device_resource_service or DeviceResourceService(db, self._audit_service)
+        self._chat_repo = ChatRepository(db)
+
+    def _broadcast_user_list(self) -> None:
+        """Emit and broadcast current online chat users to all connected clients."""
+        with self._clients_lock:
+            users = [
+                {
+                    'username': info.get('username', 'Unknown'),
+                    'ip': info.get('ip', ''),
+                    'status': 'ONLINE',
+                }
+                for info in self._clients.values()
+                if info.get('username') and info.get('username') != 'Unknown'
+            ]
+            clients_snapshot = list(self._clients.items())
+        self.users_updated.emit(users)
+        payload = json.dumps({'type': 'users', 'users': users}).encode('utf-8') + b'\n'
+        for _addr, info in clients_snapshot:
+            try:
+                info['socket'].sendall(payload)
+            except OSError:
+                pass
 
     def kick_user(self, username: str, reason: str = "Kicked by administrator") -> bool:
         """Kick a user and terminate their connection."""
@@ -1209,6 +1366,24 @@ class LANChatServer(QThread):
 
                             if msg_type == 'join':
                                 username = msg.get('username', 'Unknown')
+                                if self._block_service and self._block_service.is_device_blocked(ip):
+                                    sock.sendall(json.dumps({
+                                        'type': 'error',
+                                        'code': 'BLOCKED',
+                                        'message': f"Access blocked: Device IP {ip} is blocked by administrator"
+                                    }).encode('utf-8') + b'\n')
+                                    self.user_restricted.emit(username, f"Join rejected (Device IP {ip} blocked)")
+                                    return
+                                if self._device_resource_service:
+                                    d_ok, d_msg = self._device_resource_service.validate_device_chat(ip)
+                                    if not d_ok:
+                                        sock.sendall(json.dumps({
+                                            'type': 'error',
+                                            'code': 'DEVICE_RESTRICTED',
+                                            'message': d_msg,
+                                        }).encode('utf-8') + b'\n')
+                                        self.user_restricted.emit(username, d_msg)
+                                        return
                                 member_id = None
                                 if self._member_service:
                                     member = self._member_service.get_member_by_username(username)
@@ -1250,6 +1425,7 @@ class LANChatServer(QThread):
                                         self._clients[addr]['member_id'] = member_id
 
                                 self.user_joined.emit(username, ip)
+                                self._broadcast_user_list()
                                 self.broadcast_message(
                                     "System",
                                     f"{username} has joined the chat",
@@ -1318,7 +1494,66 @@ class LANChatServer(QThread):
                                         self.user_restricted.emit(username, "Rate limit exceeded")
                                         continue
 
-                                # If checks pass, broadcast!
+                                # 4. Device Chat Permission Check
+                                if self._device_resource_service:
+                                    d_ok, d_msg = self._device_resource_service.validate_device_chat(ip)
+                                    if not d_ok:
+                                        sock.sendall(json.dumps({
+                                            'type': 'error',
+                                            'code': 'DEVICE_RESTRICTED',
+                                            'message': d_msg,
+                                        }).encode('utf-8') + b'\n')
+                                        self.user_restricted.emit(username, d_msg)
+                                        continue
+
+                                # 5. Inappropriate Speech Content Filter & Auto-Moderation
+                                if self._moderation_service:
+                                    is_clean, matched = self._moderation_service.check_message_content(message)
+                                    if not is_clean:
+                                        err_text = f"Message blocked: inappropriate language detected ('{matched}')."
+                                        sock.sendall(json.dumps({
+                                            'type': 'error',
+                                            'code': 'INAPPROPRIATE_SPEECH',
+                                            'message': err_text,
+                                        }).encode('utf-8') + b'\n')
+                                        self.user_restricted.emit(username, f"Inappropriate speech detected: '{matched}'")
+                                        if self._audit_service:
+                                            self._audit_service.log_event(
+                                                actor_name=username,
+                                                target_name=username,
+                                                action="CHAT_INAPPROPRIATE_SPEECH",
+                                                new_value=message[:120],
+                                                reason=f"Matched keyword: {matched}",
+                                                result="BLOCKED",
+                                            )
+                                        auto_action = self._moderation_service.get_auto_mod_action()
+                                        if auto_action in ("MUTE", "BLOCK") and member_id is not None and username != "admin":
+                                            self._moderation_service.moderate_inappropriate_speech(
+                                                actor_name="SYSTEM_AUTOMOD",
+                                                target_username=username,
+                                                action=auto_action,
+                                                reason=f"Automatic moderation: inappropriate language ('{matched}')",
+                                                message_snippet=message[:120],
+                                                actor_member_id=1,
+                                                chat_server=self,
+                                            )
+                                            if auto_action == "BLOCK":
+                                                break
+                                        continue
+
+                                # If checks pass, broadcast and optionally persist!
+                                if self._save_history and self._chat_repo is not None:
+                                    try:
+                                        from database.models import ChatMessage
+                                        self._chat_repo.add(ChatMessage(
+                                            username=username,
+                                            message=message,
+                                            ip_address=ip,
+                                            timestamp=timestamp,
+                                            is_sent=False,
+                                        ))
+                                    except Exception:
+                                        pass
                                 self.chat_message.emit(
                                     username, message, ip, timestamp
                                 )
@@ -1350,6 +1585,7 @@ class LANChatServer(QThread):
             except OSError:
                 pass
             self.user_left.emit(username, ip)
+            self._broadcast_user_list()
             self.broadcast_message("System", f"{username} has left the chat")
 
     def _cleanup(self) -> None:
@@ -1383,6 +1619,7 @@ class LANChatClient(QThread):
     chat_message = Signal(str, str, str)
     chat_error = Signal(str)
     policy_updated = Signal(bool, str)
+    users_updated = Signal(list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1478,6 +1715,8 @@ class LANChatClient(QThread):
                                     msg.get('message', ''),
                                     msg.get('timestamp', ''),
                                 )
+                            elif mtype == 'users':
+                                self.users_updated.emit(msg.get('users', []))
                             elif mtype == 'policy_notice':
                                 self.policy_updated.emit(
                                     bool(msg.get('allow_chat', True)),

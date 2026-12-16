@@ -379,7 +379,7 @@ class TestLiveLoopbackAndUI(unittest.TestCase, _TempDBMixin):
         self.assertEqual(dev_page._table.columnCount(), 10)
 
         dlg = DeviceDetailsDialog(dev, self.db)
-        self.assertEqual(dlg._tabs.count(), 5)
+        self.assertEqual(dlg._tabs.count(), 6)
         dlg.close()
 
 

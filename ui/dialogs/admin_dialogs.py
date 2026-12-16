@@ -265,3 +265,159 @@ class PolicyEditDialog(QDialog):
         self._policy.allow_udp = self.chk_udp.isChecked()
 
         return self._policy
+
+
+class EditMemberDialog(QDialog):
+    """Dialog to edit an existing member's display name, optional password, or status."""
+
+    def __init__(self, member: Member, parent=None):
+        super().__init__(parent)
+        self._member = member
+        self.setWindowTitle(f"Edit Member: {member.username}")
+        self.setMinimumWidth(380)
+        from ui.themes import get_theme_manager
+        get_theme_manager().apply_to(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        user_lbl = QLabel(member.username)
+        user_lbl.setStyleSheet("font-weight: 700;")
+        form.addRow("Username:", user_lbl)
+
+        self.display_name_input = QLineEdit(member.display_name or member.username)
+        form.addRow("Display Name:", self.display_name_input)
+
+        self.password_input = QLineEdit()
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_input.setPlaceholderText("Leave empty to keep current password")
+        form.addRow("New Password:", self.password_input)
+
+        self.status_combo = QComboBox()
+        self.status_combo.addItems(["ONLINE", "OFFLINE", "DISABLED"])
+        idx = self.status_combo.findText((member.status or "OFFLINE").upper())
+        if idx >= 0:
+            self.status_combo.setCurrentIndex(idx)
+        if member.username == "admin":
+            self.status_combo.setEnabled(False)
+        form.addRow("Account Status:", self.status_combo)
+
+        layout.addLayout(form)
+
+        btn_box = QHBoxLayout()
+        btn_box.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        btn_box.addWidget(cancel_btn)
+
+        save_btn = QPushButton("Save Changes")
+        save_btn.setProperty("variant", "primary")
+        save_btn.clicked.connect(self.accept)
+        btn_box.addWidget(save_btn)
+        layout.addLayout(btn_box)
+
+    def get_data(self) -> dict:
+        return {
+            "display_name": self.display_name_input.text().strip(),
+            "new_password": self.password_input.text(),
+            "status": self.status_combo.currentText(),
+        }
+
+
+class LoginDialog(QDialog):
+    """Application authentication dialog backed by MemberService."""
+
+    def __init__(self, member_service, parent=None):
+        super().__init__(parent)
+        self._member_service = member_service
+        self.authenticated_member: Optional[Member] = None
+        self.session_token: Optional[str] = None
+
+        self.setWindowTitle("LAN Connection Manager — Sign In")
+        self.setMinimumWidth(400)
+        self.setModal(True)
+
+        from ui.themes import get_theme_manager
+        theme_mgr = get_theme_manager()
+        theme_mgr.apply_to(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+
+        title = QLabel("LAN Connection Manager")
+        title.setObjectName("sectionTitle")
+        title.setStyleSheet("font-size: 18px; font-weight: 700;")
+        layout.addWidget(title)
+
+        sub = QLabel("Sign in with your LAN member or administrator account.")
+        sub.setProperty("role", "muted")
+        sub.setWordWrap(True)
+        layout.addWidget(sub)
+
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        self.username_input = QLineEdit()
+        self.username_input.setPlaceholderText("admin or user1")
+        self.username_input.returnPressed.connect(self._attempt_login)
+        form.addRow("Username:", self.username_input)
+
+        self.password_input = QLineEdit()
+        self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.password_input.setPlaceholderText("Enter password")
+        self.password_input.returnPressed.connect(self._attempt_login)
+        form.addRow("Password:", self.password_input)
+
+        layout.addLayout(form)
+
+        self.error_label = QLabel("")
+        self.error_label.setStyleSheet(f"color: {theme_mgr.tokens.danger}; font-size: 12px;")
+        self.error_label.setWordWrap(True)
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+
+        hint = QLabel("Default seeded accounts: admin / admin123  or  user1 / user123")
+        hint.setProperty("role", "muted")
+        hint.setStyleSheet("font-size: 11px;")
+        layout.addWidget(hint)
+
+        btn_box = QHBoxLayout()
+        btn_box.addStretch()
+
+        cancel_btn = QPushButton("Exit")
+        cancel_btn.clicked.connect(self.reject)
+        btn_box.addWidget(cancel_btn)
+
+        self.login_btn = QPushButton("Sign In")
+        self.login_btn.setProperty("variant", "primary")
+        self.login_btn.setDefault(True)
+        self.login_btn.clicked.connect(self._attempt_login)
+        btn_box.addWidget(self.login_btn)
+        layout.addLayout(btn_box)
+
+    def _attempt_login(self) -> None:
+        username = self.username_input.text().strip()
+        password = self.password_input.text()
+        if not username or not password:
+            self.error_label.setText("Please enter both username and password.")
+            self.error_label.show()
+            return
+
+        ok, msg, member, token = self._member_service.authenticate(
+            username=username,
+            password=password,
+            ip_address="127.0.0.1",
+        )
+        if not ok or member is None:
+            self.error_label.setText(msg)
+            self.error_label.show()
+            return
+
+        self.authenticated_member = member
+        self.session_token = token
+        self.accept()

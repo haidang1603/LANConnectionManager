@@ -63,11 +63,11 @@ class DevicesPage(QWidget):
         layout.setSpacing(18)
 
         # ─── Top Header Section ────────────────
-        header = SectionHeader(
+        self._page_header = SectionHeader(
             "Dual-Stack Device Discovery (ARP & NDP)",
             "Scan IPv4/IPv6 devices, inspect NDP Neighbor Cache, and verify ICMP/ICMPv6 latency"
         )
-        layout.addWidget(header)
+        layout.addWidget(self._page_header)
 
         # ─── Scan Controls Card ────────────────
         controls = QFrame()
@@ -81,10 +81,10 @@ class DevicesPage(QWidget):
         ctrl_row = QHBoxLayout()
         ctrl_row.setSpacing(12)
 
-        mode_lbl = QLabel("Scan Target:")
-        mode_lbl.setProperty("role", "muted")
-        mode_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
-        ctrl_row.addWidget(mode_lbl)
+        self._mode_lbl = QLabel("Scan Target:")
+        self._mode_lbl.setProperty("role", "muted")
+        self._mode_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        ctrl_row.addWidget(self._mode_lbl)
 
         self._scan_mode = QComboBox()
         self._scan_mode.addItems([
@@ -214,6 +214,18 @@ class DevicesPage(QWidget):
         self._details_btn.clicked.connect(self._open_selected_device_details)
         filter_row.addWidget(self._details_btn)
 
+        self._alloc_btn = QPushButton("Allocate Resources")
+        self._alloc_btn.setProperty("variant", "primary")
+        self._alloc_btn.setCursor(Qt.PointingHandCursor)
+        self._alloc_btn.clicked.connect(lambda: self._open_selected_device_details(initial_tab=5))
+        filter_row.addWidget(self._alloc_btn)
+
+        self._block_btn = QPushButton("Block / Unblock")
+        self._block_btn.setProperty("variant", "danger")
+        self._block_btn.setCursor(Qt.PointingHandCursor)
+        self._block_btn.clicked.connect(self._toggle_block_selected_device)
+        filter_row.addWidget(self._block_btn)
+
         layout.addLayout(filter_row)
 
         # ─── Stacked View (Table vs Empty State)
@@ -246,13 +258,18 @@ class DevicesPage(QWidget):
         self._view_stack.addWidget(self._table)
 
         # Empty State
+        from ui.themes import IconName
         self._empty_state = EmptyStateWidget(
             title="No LAN Devices Found",
             message="No scanned hardware records exist in the local database. Choose a scan mode and click 'Start Scan' to begin subnet discovery.",
-            icon="📡",
+            icon=IconName.DEVICES,
             action_text="Start Auto Scan",
             on_action=self._start_scan
         )
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
         self._view_stack.addWidget(self._empty_state)
 
         layout.addWidget(self._view_stack, 1)
@@ -434,6 +451,12 @@ class DevicesPage(QWidget):
 
         # 0. Status Badge
         status_label = str(getattr(device, 'status', '') or ("ONLINE" if device.is_online else "OFFLINE")).upper()
+        if self._db is not None:
+            from services.block_service import BlockManagementService
+            if not hasattr(self, "_block_service") or self._block_service is None:
+                self._block_service = BlockManagementService(self._db)
+            if self._block_service.is_device_blocked(device.ip_address):
+                status_label = "BLOCKED"
         badge = StatusBadge(status_label)
         self._table.setCellWidget(row, 0, badge)
 
@@ -518,7 +541,7 @@ class DevicesPage(QWidget):
             self._add_device_to_table(device)
         self._status_label.setText(f"{len(devices)} device(s) recorded in network cache")
 
-    def _open_selected_device_details(self) -> None:
+    def _open_selected_device_details(self, initial_tab: int = 0) -> None:
         """Open DeviceDetailsDialog for the currently selected table row."""
         if not self._db or not self._device_repo:
             return
@@ -533,9 +556,50 @@ class DevicesPage(QWidget):
         device = self._device_repo.get_by_id(dev_id) if dev_id is not None else self._device_repo.get_by_ip(ip_item.text())
         if device is None:
             return
-        dlg = DeviceDetailsDialog(device, self._db, parent=self)
+        dlg = DeviceDetailsDialog(device, self._db, initial_tab=int(initial_tab), parent=self)
         dlg.exec()
         self._load_devices()
+
+    def _toggle_block_selected_device(self) -> None:
+        """Block or unblock the selected device IP at application service level."""
+        if not self._db:
+            return
+        row = self._table.currentRow()
+        if row < 0:
+            self.show_toast.emit("Select a device row first.", "warning")
+            return
+        ip_item = self._table.item(row, 1)
+        if not ip_item:
+            return
+        ip_addr = ip_item.text().strip()
+        dev_id = ip_item.data(Qt.UserRole)
+        mac_item = self._table.item(row, 5)
+        mac_addr = mac_item.text().strip() if mac_item and mac_item.text() != "N/A" else ""
+
+        from services.block_service import BlockManagementService
+        from ui.components import ConfirmationDialog
+        if not hasattr(self, "_block_service") or self._block_service is None:
+            self._block_service = BlockManagementService(self._db)
+
+        currently_blocked = self._block_service.is_device_blocked(ip_addr)
+        action_word = "Unblock" if currently_blocked else "Block"
+        dlg = ConfirmationDialog(
+            f"{action_word} Device",
+            f"{action_word} device {ip_addr} from LAN Chat and File Transfer services?",
+            confirm_label=action_word,
+            danger=not currently_blocked,
+            parent=self,
+        )
+        if dlg.exec():
+            if currently_blocked:
+                ok, msg = self._block_service.unblock_device("admin", ip_addr)
+            else:
+                ok, msg = self._block_service.block_device(
+                    "admin", ip_addr, mac_address=mac_addr, device_id=dev_id
+                )
+            self.show_toast.emit(msg, "success" if ok else "error")
+            if ok:
+                self._load_devices()
 
     def _filter_table(self, query: str = "") -> None:
         """Filter table rows based on search, status filter, IP version, and device type."""
@@ -583,6 +647,20 @@ class DevicesPage(QWidget):
                 show = match
 
             self._table.setRowHidden(row, not show)
+
+    def retranslate(self, _lang: str = "") -> None:
+        """Retranslate DevicesPage labels and controls for active language."""
+        if not hasattr(self, "_lang_mgr"):
+            return
+        tr_k = self._lang_mgr.tr_key
+        self._page_header.set_text(tr_k("devices.title"), tr_k("devices.subtitle"))
+        self._mode_lbl.setText(tr_k("devices.scan_target"))
+        self._scan_btn.setText(tr_k("devices.start_scan"))
+        self._stop_btn.setText(tr_k("devices.stop"))
+        if hasattr(self, "_alloc_btn"):
+            self._alloc_btn.setText(tr_k("devices.allocate"))
+        if hasattr(self, "_block_btn"):
+            self._block_btn.setText(tr_k("devices.block"))
 
     def refresh(self) -> None:
         """Refresh the page data."""

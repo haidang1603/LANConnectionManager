@@ -155,18 +155,27 @@ class UtilitiesPage(QWidget):
         layout.setContentsMargins(24, 16, 24, 24)
         layout.setSpacing(14)
 
-        header = SectionHeader(
+        self._page_header = SectionHeader(
             "Dual-Stack Network Utilities",
             "ICMP/ICMPv6 Ping, DNS A/AAAA Lookup, TCP Port Checker, and Interface Diagnostics"
         )
-        layout.addWidget(header)
+        layout.addWidget(self._page_header)
 
         tabs = QTabWidget()
-        tabs.addTab(self._create_ping_tab(), "📶 Ping (IPv4/IPv6)")
-        tabs.addTab(self._create_dns_tab(), "🌐 DNS (A/AAAA)")
-        tabs.addTab(self._create_port_tab(), "🔌 TCP Port Check")
-        tabs.addTab(self._create_iface_tab(), "🖥️ Interfaces & Diagnostics")
+        tabs.addTab(self._create_ping_tab(), "Ping (IPv4/IPv6)")
+        tabs.addTab(self._create_dns_tab(), "DNS (A/AAAA)")
+        tabs.addTab(self._create_port_tab(), "TCP Port Check")
+        tabs.addTab(self._create_iface_tab(), "Interfaces & Diagnostics")
         layout.addWidget(tabs, 1)
+
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
+
+    def retranslate(self, _lang: str = "") -> None:
+        if hasattr(self, "_lang_mgr") and hasattr(self, "_page_header"):
+            self._page_header.set_text(self._lang_mgr.tr_key("utilities.title"))
 
     @staticmethod
     def _ip_ver_combo() -> QComboBox:
@@ -244,7 +253,7 @@ class UtilitiesPage(QWidget):
         ver_str = f"IPv{res.ip_version}" if res.ip_version else "Unknown"
         if res.reachable:
             self._ping_summary.setText(
-                f"✅ Reachable [{ver_str}] {res.resolved_ip} │ "
+                f"Reachable [{ver_str}] {res.resolved_ip} │ "
                 f"Avg: {res.avg_latency_ms} ms (Min: {res.min_latency_ms} / Max: {res.max_latency_ms}) │ "
                 f"Loss: {res.packet_loss_pct}%"
             )
@@ -252,7 +261,7 @@ class UtilitiesPage(QWidget):
         else:
             err_label = "Tool/DNS Error" if res.error_type in ("dns_error", "tool_error") else "No Response"
             self._ping_summary.setText(
-                f"❌ {err_label} [{ver_str}] {res.resolved_ip or res.target} │ "
+                f"{err_label} [{ver_str}] {res.resolved_ip or res.target} │ "
                 f"Loss: {res.packet_loss_pct}% │ {res.error_message}"
             )
             self._ping_summary.setStyleSheet("color: #ef4444; font-weight: 700;")
@@ -273,7 +282,7 @@ class UtilitiesPage(QWidget):
         self._dns_host.returnPressed.connect(self._run_dns)
         row.addWidget(self._dns_host, 1)
 
-        self._dns_btn = QPushButton("🔍 Lookup A / AAAA")
+        self._dns_btn = QPushButton("Lookup A / AAAA")
         self._dns_btn.clicked.connect(self._run_dns)
         row.addWidget(self._dns_btn)
         layout.addLayout(row)
@@ -409,7 +418,7 @@ class UtilitiesPage(QWidget):
         refresh_btn.clicked.connect(self.refresh)
         top_row.addWidget(refresh_btn)
 
-        self._diag_btn = QPushButton("🩺 Run Dual-Stack Diagnostics")
+        self._diag_btn = QPushButton("Run Dual-Stack Diagnostics")
         self._diag_btn.clicked.connect(self._run_diagnostics)
         top_row.addWidget(self._diag_btn)
         layout.addLayout(top_row)

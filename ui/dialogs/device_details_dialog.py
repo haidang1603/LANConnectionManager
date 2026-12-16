@@ -9,15 +9,19 @@ from typing import Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -34,6 +38,7 @@ from database.repository import (
 )
 from services.device_history_service import DeviceHistoryService
 from services.device_identification_service import DeviceIdentificationService
+from services.device_resource_service import DeviceResourceService
 from services.network_event_service import NetworkEventService
 
 
@@ -45,22 +50,30 @@ class DeviceDetailsDialog(QDialog):
         device: Device,
         db: Database,
         can_edit: bool = True,
+        initial_tab: int = 0,
+        actor_name: str = "admin",
+        actor_member_id: Optional[int] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self._device = device
         self._db = db
         self._can_edit = can_edit
+        self._actor_name = actor_name
+        self._actor_member_id = actor_member_id
         self._device_repo = DeviceRepository(db)
         self._obs_repo = DeviceObservationRepository(db)
         self._history_service = DeviceHistoryService(db)
         self._event_service = NetworkEventService(db)
         self._id_service = DeviceIdentificationService(db)
+        self._resource_service = DeviceResourceService(db)
 
         self.setWindowTitle(f"Device Details — {device.display_name or device.hostname or device.ip_address}")
-        self.resize(780, 540)
+        self.resize(780, 560)
         self._setup_ui()
         self._load_data()
+        if 0 <= initial_tab < self._tabs.count():
+            self._tabs.setCurrentIndex(initial_tab)
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -153,6 +166,77 @@ class DeviceDetailsDialog(QDialog):
         self._events_table = self._create_table(["Timestamp", "Severity", "Type", "Message", "Read"])
         self._tabs.addTab(self._events_table, "Events")
 
+        # Tab 6: Resource Allocation & Permissions
+        self._alloc_tab = QWidget()
+        al_layout = QVBoxLayout(self._alloc_tab)
+        al_form = QFormLayout()
+        al_form.setSpacing(10)
+
+        self._quota_mb_spin = QDoubleSpinBox()
+        self._quota_mb_spin.setRange(0.0, 1048576.0)
+        self._quota_mb_spin.setDecimals(2)
+        self._quota_mb_spin.setSingleStep(50.0)
+        self._quota_mb_spin.setSuffix(" MB (0 = unlimited)")
+        self._quota_mb_spin.setEnabled(self._can_edit)
+        al_form.addRow("Allocated Data Quota:", self._quota_mb_spin)
+
+        usage_row = QHBoxLayout()
+        self._usage_lbl = QLabel("Used: 0.00 MB")
+        usage_row.addWidget(self._usage_lbl)
+        self._usage_bar = QProgressBar()
+        self._usage_bar.setRange(0, 100)
+        self._usage_bar.setValue(0)
+        usage_row.addWidget(self._usage_bar, 1)
+        self._reset_usage_btn = QPushButton("Reset Usage")
+        self._reset_usage_btn.setEnabled(self._can_edit)
+        self._reset_usage_btn.clicked.connect(self._reset_device_usage)
+        usage_row.addWidget(self._reset_usage_btn)
+        al_form.addRow("Current Usage:", usage_row)
+
+        self._dev_max_file_spin = QDoubleSpinBox()
+        self._dev_max_file_spin.setRange(0.0, 102400.0)
+        self._dev_max_file_spin.setDecimals(2)
+        self._dev_max_file_spin.setSuffix(" MB (0 = unlimited)")
+        self._dev_max_file_spin.setEnabled(self._can_edit)
+        al_form.addRow("Max File Size:", self._dev_max_file_spin)
+
+        self._dev_bw_spin = QSpinBox()
+        self._dev_bw_spin.setRange(0, 1000000)
+        self._dev_bw_spin.setSuffix(" KB/s (0 = unlimited)")
+        self._dev_bw_spin.setEnabled(self._can_edit)
+        al_form.addRow("Bandwidth Limit:", self._dev_bw_spin)
+
+        self._dev_conn_spin = QSpinBox()
+        self._dev_conn_spin.setRange(0, 500)
+        self._dev_conn_spin.setSuffix(" (0 = unlimited)")
+        self._dev_conn_spin.setEnabled(self._can_edit)
+        al_form.addRow("Max Connections:", self._dev_conn_spin)
+
+        perms_row = QHBoxLayout()
+        self._chk_dev_chat = QCheckBox("Allow LAN Chat")
+        self._chk_dev_send = QCheckBox("Allow File Send")
+        self._chk_dev_recv = QCheckBox("Allow File Receive")
+        self._chk_dev_tcp = QCheckBox("Allow TCP")
+        self._chk_dev_udp = QCheckBox("Allow UDP")
+        for chk in (self._chk_dev_chat, self._chk_dev_send, self._chk_dev_recv, self._chk_dev_tcp, self._chk_dev_udp):
+            chk.setChecked(True)
+            chk.setEnabled(self._can_edit)
+            perms_row.addWidget(chk)
+        al_form.addRow("Device Permissions:", perms_row)
+
+        al_layout.addLayout(al_form)
+        if self._can_edit:
+            save_alloc_row = QHBoxLayout()
+            save_alloc_row.addStretch()
+            self._save_alloc_btn = QPushButton("Save Resource Allocation")
+            self._save_alloc_btn.setProperty("variant", "primary")
+            self._save_alloc_btn.clicked.connect(self._save_allocation)
+            save_alloc_row.addWidget(self._save_alloc_btn)
+            al_layout.addLayout(save_alloc_row)
+        al_layout.addStretch()
+
+        self._tabs.addTab(self._alloc_tab, "Resource Allocation")
+
         # Bottom close button
         btn_row = QHBoxLayout()
         btn_row.addStretch()
@@ -224,6 +308,73 @@ class DeviceDetailsDialog(QDialog):
             self._events_table.setItem(r, 2, QTableWidgetItem(ev.event_type))
             self._events_table.setItem(r, 3, QTableWidgetItem(ev.title))
             self._events_table.setItem(r, 4, QTableWidgetItem("Yes" if ev.is_read else "Unread"))
+
+        self._load_allocation()
+
+    def _load_allocation(self) -> None:
+        alloc = self._resource_service.get_allocation(
+            device_id=self._device.id, ip_address=self._device.ip_address
+        )
+        if not alloc:
+            self._usage_lbl.setText("Used: 0.00 MB / Unlimited")
+            self._usage_bar.setValue(0)
+            return
+        quota_mb = float(alloc.get("allocated_quota_mb", 0.0) or 0.0)
+        used_mb = float(alloc.get("used_bytes", 0) or 0) / (1024 * 1024)
+        self._quota_mb_spin.setValue(quota_mb)
+        self._dev_max_file_spin.setValue(float(alloc.get("max_file_size_mb", 0.0) or 0.0))
+        self._dev_bw_spin.setValue(int(alloc.get("max_bandwidth_kbps", 0) or 0))
+        self._dev_conn_spin.setValue(int(alloc.get("max_connections", 0) or 0))
+        self._chk_dev_chat.setChecked(bool(alloc.get("allow_chat", 1)))
+        self._chk_dev_send.setChecked(bool(alloc.get("allow_file_send", 1)))
+        self._chk_dev_recv.setChecked(bool(alloc.get("allow_file_receive", 1)))
+        self._chk_dev_tcp.setChecked(bool(alloc.get("allow_tcp", 1)))
+        self._chk_dev_udp.setChecked(bool(alloc.get("allow_udp", 1)))
+
+        if quota_mb > 0:
+            pct = min(100, int((used_mb / quota_mb) * 100))
+            self._usage_lbl.setText(f"Used: {used_mb:.2f} MB / {quota_mb:.2f} MB")
+            self._usage_bar.setValue(pct)
+        else:
+            self._usage_lbl.setText(f"Used: {used_mb:.2f} MB / Unlimited")
+            self._usage_bar.setValue(0)
+
+    def _save_allocation(self) -> None:
+        ok, msg = self._resource_service.allocate_resources(
+            actor_name=self._actor_name,
+            actor_member_id=self._actor_member_id,
+            device_id=self._device.id,
+            ip_address=self._device.ip_address,
+            mac_address=self._device.mac_address or "",
+            allocated_quota_mb=self._quota_mb_spin.value(),
+            max_file_size_mb=self._dev_max_file_spin.value(),
+            max_bandwidth_kbps=self._dev_bw_spin.value(),
+            max_connections=self._dev_conn_spin.value(),
+            allow_chat=self._chk_dev_chat.isChecked(),
+            allow_file_send=self._chk_dev_send.isChecked(),
+            allow_file_receive=self._chk_dev_recv.isChecked(),
+            allow_tcp=self._chk_dev_tcp.isChecked(),
+            allow_udp=self._chk_dev_udp.isChecked(),
+        )
+        if ok:
+            self._load_allocation()
+            QMessageBox.information(self, "Saved", msg)
+        else:
+            QMessageBox.warning(self, "Denied", msg)
+
+    def _reset_device_usage(self) -> None:
+        if self._device.id is None:
+            return
+        ok, msg = self._resource_service.reset_device_usage(
+            actor_name=self._actor_name,
+            actor_member_id=self._actor_member_id,
+            device_id=self._device.id,
+        )
+        if ok:
+            self._load_allocation()
+            QMessageBox.information(self, "Reset", msg)
+        else:
+            QMessageBox.warning(self, "Denied", msg)
 
     def _save_overview(self) -> None:
         if self._device.id is None:

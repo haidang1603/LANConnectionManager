@@ -133,11 +133,15 @@ class DashboardPage(QWidget):
     def __init__(self, device_service: DeviceService,
                  monitoring_service: MonitoringService,
                  traffic_monitor: TrafficMonitor,
+                 service_status_provider=None,
+                 transfer_count_provider=None,
                  parent=None):
         super().__init__(parent)
         self._device_service = device_service
         self._monitoring_service = monitoring_service
         self._traffic_monitor = traffic_monitor
+        self._service_status_provider = service_status_provider
+        self._transfer_count_provider = transfer_count_provider
 
         # Cache for network info (refreshed less frequently)
         self._cached_iface = None
@@ -187,16 +191,42 @@ class DashboardPage(QWidget):
         kpi_row.addWidget(self._active_card)
         layout.addLayout(kpi_row)
 
-        # ─── Phase 03 Monitoring Indicators ──────
+        # ─── Phase 03/06 Monitoring Indicators ───
         phase3_row = QHBoxLayout()
         phase3_row.setSpacing(16)
         self._stale_card = StatCard("Stale Devices", "0", "Missed recent probe", COLOR_WARNING, icon_name=IconName.ALERT_TRIANGLE)
         self._new_devices_card = StatCard("Newly Discovered", "0", "Recent new-device events", COLOR_CYAN, icon_name=IconName.PLUS)
         self._unread_alerts_card = StatCard("Unread Alerts", "0", "Network change events", COLOR_OFFLINE, icon_name=IconName.ALERTS)
+        self._transfers_card = StatCard("Active Transfers", "0", "Ongoing & queued files", COLOR_PURPLE, icon_name=IconName.UPLOAD)
         phase3_row.addWidget(self._stale_card)
         phase3_row.addWidget(self._new_devices_card)
         phase3_row.addWidget(self._unread_alerts_card)
+        phase3_row.addWidget(self._transfers_card)
         layout.addLayout(phase3_row)
+
+        # ─── Services Status Strip & Newly Discovered Devices ─
+        services_card = QFrame()
+        services_card.setObjectName("card")
+        services_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        srv_layout = QHBoxLayout(services_card)
+        srv_layout.setContentsMargins(18, 12, 18, 12)
+        srv_layout.setSpacing(14)
+
+        self._services_lbl = QLabel("Network Services:")
+        self._services_lbl.setStyleSheet("font-weight: 700; font-size: 12px;")
+        srv_layout.addWidget(self._services_lbl)
+
+        self._service_badges: dict[str, StatusBadge] = {}
+        for svc_name in ("TCP Server", "UDP Listener", "LAN Chat", "File Receiver"):
+            item_lbl = QLabel(f"{svc_name}:")
+            item_lbl.setProperty("role", "muted")
+            item_lbl.setStyleSheet("font-size: 12px;")
+            badge = StatusBadge("STOPPED", "STOPPED")
+            self._service_badges[svc_name] = badge
+            srv_layout.addWidget(item_lbl)
+            srv_layout.addWidget(badge)
+        srv_layout.addStretch()
+        layout.addWidget(services_card)
 
         # ─── Middle Section: Network Telemetry & Real-Time Bandwidth ─
         mid_layout = QHBoxLayout()
@@ -339,6 +369,28 @@ class DashboardPage(QWidget):
 
         bottom_layout.addWidget(actions_frame, 35)
         layout.addLayout(bottom_layout)
+
+        # ─── Newly Discovered Devices Overview ─
+        recent_dev_card = QFrame()
+        recent_dev_card.setObjectName("card")
+        recent_dev_card.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        rd_layout = QVBoxLayout(recent_dev_card)
+        rd_layout.setContentsMargins(20, 16, 20, 16)
+        rd_layout.setSpacing(10)
+
+        self._recent_dev_header = SectionHeader(
+            "Recently Discovered Devices",
+            "Latest hosts observed across IPv4 and IPv6 discovery scans"
+        )
+        rd_layout.addWidget(self._recent_dev_header)
+
+        self._recent_devices_table = ModernTable(["IP Address", "Hostname", "Device Type", "Discovery", "Status"])
+        self._recent_devices_table.setSortingEnabled(False)
+        self._recent_devices_table.setFixedHeight(175)
+        self._recent_devices_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        self._recent_devices_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        rd_layout.addWidget(self._recent_devices_table)
+        layout.addWidget(recent_dev_card)
 
         scroll.setWidget(content)
         outer = QVBoxLayout(self)
@@ -505,3 +557,35 @@ class DashboardPage(QWidget):
                 self._events_table.setItem(row_idx, 2, m_item)
         except Exception as e:
             logger.debug("Dashboard events feed error: %s", e)
+
+        # 5. Live Service Status & Active File Transfers
+        try:
+            if callable(self._transfer_count_provider):
+                self._transfers_card.set_value(str(self._transfer_count_provider()))
+            if callable(self._service_status_provider):
+                statuses = self._service_status_provider() or {}
+                for svc_name, badge in self._service_badges.items():
+                    running = bool(statuses.get(svc_name, False))
+                    st = "RUNNING" if running else "STOPPED"
+                    badge.set_status(st, st)
+        except Exception as e:
+            logger.debug("Dashboard service status error: %s", e)
+
+        # 6. Recently Discovered Devices table
+        try:
+            if hasattr(self, "_recent_devices_table"):
+                devices = sorted(
+                    self._device_service.get_all_devices(),
+                    key=lambda d: str(getattr(d, "first_discovered", "") or getattr(d, "last_seen", "") or ""),
+                    reverse=True,
+                )[:5]
+                self._recent_devices_table.setRowCount(len(devices))
+                for r_idx, dev in enumerate(devices):
+                    self._recent_devices_table.setItem(r_idx, 0, QTableWidgetItem(dev.ip_address))
+                    self._recent_devices_table.setItem(r_idx, 1, QTableWidgetItem(dev.display_name or dev.hostname or "N/A"))
+                    self._recent_devices_table.setItem(r_idx, 2, QTableWidgetItem(getattr(dev, "device_type", "") or "Unknown"))
+                    self._recent_devices_table.setItem(r_idx, 3, QTableWidgetItem(getattr(dev, "last_discovery_method", "") or "-"))
+                    st = str(getattr(dev, "status", "") or ("ONLINE" if dev.is_online else "OFFLINE")).upper()
+                    self._recent_devices_table.setCellWidget(r_idx, 4, StatusBadge(st, st))
+        except Exception as e:
+            logger.debug("Dashboard recent devices error: %s", e)

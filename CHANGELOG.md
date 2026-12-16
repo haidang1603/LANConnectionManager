@@ -1,5 +1,24 @@
 # Changelog
 
+## [Phase 07 — Per-Device Resource Allocation & Chat Speech Moderation] - 2026-12-16
+
+### Added
+- **Per-Device Resource Allocation & Permissions** (`database/database.py`, `database/repository.py`, `services/device_resource_service.py`, `ui/dialogs/device_details_dialog.py`, `ui/devices_page.py`, `network/socket_manager.py`): Added `device_resource_quotas` persistence, `DeviceResourceService` (MB quota, max file size MB, bandwidth KB/s, max connections, and granular Chat/File Send/File Receive/TCP/UDP permissions with `admin.resource.manage` RBAC), Tab 6 `"Resource Allocation"` in `DeviceDetailsDialog` plus `"Allocate Resources"` action on `DevicesPage`, and live enforcement in `FileTransferServer` and `LANChatServer`.
+- **Chat Inappropriate Speech Filter & Moderation** (`services/chat_moderation_service.py`, `network/socket_manager.py`, `ui/connections_page.py`, `ui/main_window.py`, `app/i18n.py`): Added forbidden-word detection (`check_message_content`, `set_forbidden_words`) and auto-moderation (`WARN` / `MUTE` / `BLOCK`), RBAC-protected `moderate_inappropriate_speech` (`MUTE`, `BLOCK`, `DELETE`) protecting the primary `admin`, and live **Mute**, **Block**, **Delete User**, and **Speech Filter** controls in `ConnectionsPage`.
+- **Tests**: Added `tests/test_phase7_device_quota_and_moderation.py` covering device quota RBAC/runtime enforcement, `FileTransferServer` MB quota limits, `ChatModerationService` speech filtering/moderation, `LANChatServer` auto-blocking, and Phase 07 UI controls.
+
+## [Phase 05 & 06 — Modern UI/UX, Bilingual EN/VI, & 12-Module Completeness] - 2026-12-16
+
+### Added
+- **Modern UI/UX Redesign** (`ui/themes/tokens.py`, `ui/themes/icons.py`, `ui/themes/theme_manager.py`, `ui/components.py`, `ui/header.py`): Light/Dark theme tokens with hot-reload QSS compilation, inline SVG vector icon engine, collapsible `AppSidebar`, 17 theme-aware reusable components, and `QPainter` sparkline charts.
+- **Bilingual English / Vietnamese UI** (`app/i18n.py`): Live `EN` / `VI` language switching in `AppHeader` and `SettingsPage` across all application pages and controls.
+- **Session Sign-In / Sign-Out & User CRUD** (`main.py`, `ui/dialogs/admin_dialogs.py`, `services/member_service.py`, `ui/admin_page.py`): Startup `LoginDialog` (`LCM_SKIP_LOGIN=1` env override for headless tooling), `AppHeader` Sign Out/Switch Account flow, role-gated admin nav, plus `edit_member`, `set_member_disabled`, and `delete_member`.
+- **Application-Level Device Blocking** (`services/block_service.py`, `database/repository.py`, `ui/devices_page.py`, `network/socket_manager.py`): Persistent `device_blocks` table + socket enforcement blocking Chat/File Transfer from blocked device IPs.
+- **File Transfer Queue, Pause/Resume & SHA-256 Integrity** (`network/socket_manager.py`, `ui/connections_page.py`): Multi-file queue selection, Pause/Resume/Cancel controls, streaming SHA-256 verification, and `TransferRepository` history table.
+- **LAN Chat Presence, History & Active Connection Duration** (`network/socket_manager.py`, `ui/connections_page.py`): Live `users_updated` online peer list, configurable SQLite chat history persistence, background message toast alerts, and connection `Duration` column.
+- **Traffic History, Dashboard Services, Logs Filters & Full Settings** (`ui/monitor_page.py`, `ui/dashboard.py`, `ui/logs_page.py`, `ui/settings_page.py`, `database/database.py`): `traffic_history` persistence, Dashboard active transfers/service badges/recent devices table, Logs date/module filtering, and 4-tab Settings with validated `DatabaseManager.restore()` and System Health Check.
+- **Tests**: Added `tests/test_phase5_ui.py` and `tests/test_phase6_completeness.py`.
+
 ## [Phase 04 — Advanced Resource Management & Access Control] - 2026-11-15
 
 ### Added

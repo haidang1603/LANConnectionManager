@@ -463,6 +463,44 @@ class LogRepository:
         )
         return [self._row_to_log(row) for row in rows]
 
+    def get_filtered(
+        self,
+        level: Optional[str] = None,
+        query: Optional[str] = None,
+        user_or_module: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: int = 500,
+    ) -> List[NetworkLog]:
+        """Filter logs by level, keyword, module/user, and date range."""
+        sql = "SELECT * FROM network_logs WHERE 1=1"
+        params: list = []
+        if level and level.upper() not in ("ALL", "ALL LEVELS"):
+            sql += " AND level = ?"
+            params.append(level.upper())
+        if user_or_module and user_or_module.upper() != "ALL":
+            sql += " AND (module = ? OR message LIKE ?)"
+            params.extend([user_or_module, f"%{user_or_module}%"])
+        if query:
+            term = f"%{query}%"
+            sql += " AND (message LIKE ? OR module LIKE ? OR level LIKE ?)"
+            params.extend([term, term, term])
+        if start_date:
+            sql += " AND date(timestamp) >= date(?)"
+            params.append(start_date)
+        if end_date:
+            sql += " AND date(timestamp) <= date(?)"
+            params.append(end_date)
+        sql += " ORDER BY timestamp DESC, id DESC LIMIT ?"
+        params.append(limit)
+        rows = self.db.fetch_all(sql, tuple(params))
+        return [self._row_to_log(row) for row in rows]
+
+    def get_modules(self) -> List[str]:
+        """Return distinct module names recorded in logs."""
+        rows = self.db.fetch_all("SELECT DISTINCT module FROM network_logs ORDER BY module ASC")
+        return [str(r["module"]) for r in rows if r["module"]]
+
     def clear(self) -> None:
         """Clear all logs."""
         self.db.execute("DELETE FROM network_logs")
@@ -768,6 +806,19 @@ class MemberRepository:
 
     def update_group(self, member_id: int, group_id: int) -> None:
         self.db.execute("UPDATE members SET group_id = ? WHERE id = ?", (group_id, member_id))
+
+    def delete(self, member_id: int) -> bool:
+        """Delete a member record safely (sessions & blocks cascade/clean)."""
+        member = self.get_by_id(member_id)
+        if not member:
+            return False
+        if member.username == "admin":
+            return False
+        self.db.execute("DELETE FROM sessions WHERE member_id = ?", (member_id,))
+        self.db.execute("DELETE FROM member_blocks WHERE member_id = ?", (member_id,))
+        self.db.execute("DELETE FROM member_resource_policies WHERE member_id = ?", (member_id,))
+        cursor = self.db.execute("DELETE FROM members WHERE id = ?", (member_id,))
+        return cursor.rowcount > 0
 
     def get_by_id(self, member_id: int) -> Optional[Member]:
         row = self.db.fetch_one("""
@@ -1927,3 +1978,211 @@ class ResourceEventRepository:
             dedup_key=r["dedup_key"] or "",
             created_at=r["created_at"],
         )
+
+
+class DeviceBlockRepository:
+    """Repository for application-level device/IP blocks."""
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+
+    def block_device(
+        self,
+        ip_address: str,
+        mac_address: str = "",
+        device_id: Optional[int] = None,
+        reason: str = "",
+        blocked_by: str = "admin",
+    ) -> int:
+        # Deactivate prior active blocks for same IP to avoid duplicates
+        self.db.execute(
+            "UPDATE device_blocks SET is_active = 0, unblocked_at = datetime('now') WHERE ip_address = ? AND is_active = 1",
+            (ip_address,),
+        )
+        cursor = self.db.execute(
+            """INSERT INTO device_blocks (device_id, ip_address, mac_address, reason, blocked_by, is_active)
+               VALUES (?, ?, ?, ?, ?, 1)""",
+            (device_id, ip_address, mac_address or "", reason or "Administrative device block", blocked_by),
+        )
+        return cursor.lastrowid
+
+    def unblock_device(self, ip_address: str) -> bool:
+        cursor = self.db.execute(
+            "UPDATE device_blocks SET is_active = 0, unblocked_at = datetime('now') WHERE ip_address = ? AND is_active = 1",
+            (ip_address,),
+        )
+        return cursor.rowcount > 0
+
+    def is_ip_blocked(self, ip_address: str) -> bool:
+        if not ip_address:
+            return False
+        row = self.db.fetch_one(
+            "SELECT id FROM device_blocks WHERE ip_address = ? AND is_active = 1 LIMIT 1",
+            (ip_address,),
+        )
+        return row is not None
+
+    def get_active_blocks(self) -> List[dict]:
+        rows = self.db.fetch_all(
+            "SELECT * FROM device_blocks WHERE is_active = 1 ORDER BY created_at DESC, id DESC"
+        )
+        return [dict(r) for r in rows]
+
+
+class TrafficHistoryRepository:
+    """Repository for persisting sampled network traffic throughput statistics."""
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+
+    def add(
+        self,
+        interface_name: str,
+        download_bps: float,
+        upload_bps: float,
+        bytes_recv: int,
+        bytes_sent: int,
+    ) -> int:
+        cursor = self.db.execute(
+            """INSERT INTO traffic_history
+               (interface_name, download_bps, upload_bps, bytes_recv, bytes_sent)
+               VALUES (?, ?, ?, ?, ?)""",
+            (interface_name or "All", float(download_bps), float(upload_bps), int(bytes_recv), int(bytes_sent)),
+        )
+        return cursor.lastrowid
+
+    def get_recent(self, limit: int = 200, interface_name: Optional[str] = None) -> List[dict]:
+        if interface_name and interface_name != "All":
+            rows = self.db.fetch_all(
+                "SELECT * FROM traffic_history WHERE interface_name = ? ORDER BY id DESC LIMIT ?",
+                (interface_name, limit),
+            )
+        else:
+            rows = self.db.fetch_all(
+                "SELECT * FROM traffic_history ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+        return [dict(r) for r in rows]
+
+    def clear(self) -> None:
+        self.db.execute("DELETE FROM traffic_history")
+
+
+class DeviceResourceQuotaRepository:
+    """Repository for per-device resource allocations (MB quota, bandwidth, permissions)."""
+
+    def __init__(self, db: DatabaseManager):
+        self.db = db
+
+    def upsert(
+        self,
+        device_id: Optional[int],
+        ip_address: str,
+        mac_address: str = "",
+        allocated_quota_mb: float = 0.0,
+        max_file_size_mb: float = 0.0,
+        max_bandwidth_kbps: int = 0,
+        max_connections: int = 0,
+        allow_chat: bool = True,
+        allow_file_send: bool = True,
+        allow_file_receive: bool = True,
+        allow_tcp: bool = True,
+        allow_udp: bool = True,
+        updated_by: str = "admin",
+    ) -> dict:
+        existing = (
+            self.get_by_device_id(device_id) if device_id is not None else self.get_by_ip(ip_address)
+        )
+        if existing is None and ip_address:
+            existing = self.get_by_ip(ip_address)
+
+        params = (
+            device_id,
+            ip_address,
+            mac_address or "",
+            float(allocated_quota_mb),
+            float(max_file_size_mb),
+            int(max_bandwidth_kbps),
+            int(max_connections),
+            1 if allow_chat else 0,
+            1 if allow_file_send else 0,
+            1 if allow_file_receive else 0,
+            1 if allow_tcp else 0,
+            1 if allow_udp else 0,
+            updated_by or "admin",
+        )
+        if existing is not None:
+            self.db.execute(
+                """UPDATE device_resource_quotas
+                   SET device_id = COALESCE(?, device_id),
+                       ip_address = ?,
+                       mac_address = ?,
+                       allocated_quota_mb = ?,
+                       max_file_size_mb = ?,
+                       max_bandwidth_kbps = ?,
+                       max_connections = ?,
+                       allow_chat = ?,
+                       allow_file_send = ?,
+                       allow_file_receive = ?,
+                       allow_tcp = ?,
+                       allow_udp = ?,
+                       updated_by = ?,
+                       updated_at = datetime('now')
+                   WHERE id = ?""",
+                params + (existing["id"],),
+            )
+            return self.get_by_ip(ip_address) or dict(existing)
+
+        self.db.execute(
+            """INSERT INTO device_resource_quotas
+               (device_id, ip_address, mac_address, allocated_quota_mb, max_file_size_mb,
+                max_bandwidth_kbps, max_connections, allow_chat, allow_file_send,
+                allow_file_receive, allow_tcp, allow_udp, updated_by, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))""",
+            params,
+        )
+        return self.get_by_ip(ip_address) or {}
+
+    def get_by_device_id(self, device_id: int) -> Optional[dict]:
+        row = self.db.fetch_one(
+            "SELECT * FROM device_resource_quotas WHERE device_id = ?",
+            (device_id,),
+        )
+        return dict(row) if row else None
+
+    def get_by_ip(self, ip_address: str) -> Optional[dict]:
+        if not ip_address:
+            return None
+        row = self.db.fetch_one(
+            "SELECT * FROM device_resource_quotas WHERE ip_address = ? ORDER BY id DESC LIMIT 1",
+            (ip_address,),
+        )
+        return dict(row) if row else None
+
+    def get_all(self) -> List[dict]:
+        rows = self.db.fetch_all("SELECT * FROM device_resource_quotas ORDER BY ip_address ASC")
+        return [dict(r) for r in rows]
+
+    def add_used_bytes(self, ip_address: str, delta_bytes: int) -> None:
+        if not ip_address or delta_bytes <= 0:
+            return
+        self.db.execute(
+            """UPDATE device_resource_quotas
+               SET used_bytes = used_bytes + ?, updated_at = datetime('now')
+               WHERE ip_address = ?""",
+            (int(delta_bytes), ip_address),
+        )
+
+    def reset_usage(self, device_id: int) -> bool:
+        cursor = self.db.execute(
+            "UPDATE device_resource_quotas SET used_bytes = 0, updated_at = datetime('now') WHERE device_id = ?",
+            (device_id,),
+        )
+        return cursor.rowcount > 0
+
+    def delete(self, device_id: int) -> bool:
+        cursor = self.db.execute(
+            "DELETE FROM device_resource_quotas WHERE device_id = ?",
+            (device_id,),
+        )
+        return cursor.rowcount > 0

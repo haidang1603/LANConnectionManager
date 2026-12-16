@@ -4,7 +4,8 @@ from collections import deque
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame,
-    QPushButton, QComboBox, QGridLayout, QScrollArea
+    QPushButton, QComboBox, QGridLayout, QScrollArea,
+    QHeaderView, QTableWidgetItem,
 )
 from PySide6.QtCore import Qt, QTimer, QRectF, Signal
 from PySide6.QtGui import QPainter, QPen, QColor, QLinearGradient, QPainterPath, QFont, QBrush
@@ -12,7 +13,7 @@ from PySide6.QtGui import QPainter, QPen, QColor, QLinearGradient, QPainterPath,
 from network.traffic_monitor import TrafficMonitor
 from utils.helpers import format_bytes, format_speed
 from ui.components import (
-    StatCard, SectionHeader,
+    ModernTable, StatCard, SectionHeader,
     COLOR_ONLINE, COLOR_CYAN, COLOR_WARNING, COLOR_PURPLE, COLOR_ACCENT
 )
 from ui.themes import get_theme_manager
@@ -160,7 +161,7 @@ class TrafficChart(QWidget):
             painter.drawEllipse(int(lx) - 3, int(ly) - 3, 6, 6)
 
         # Y-axis labels
-        painter.setPen(QColor("#64748b"))
+        painter.setPen(QColor(t.text_muted))
         painter.setFont(QFont("Consolas", 8))
         for i in range(5):
             y = chart_y + (chart_h * i / 4)
@@ -179,11 +180,14 @@ class MonitorPage(QWidget):
 
     show_toast = Signal(str, str)
 
-    def __init__(self, traffic_monitor: TrafficMonitor, parent=None):
+    def __init__(self, traffic_monitor: TrafficMonitor, db=None, parent=None):
         super().__init__(parent)
         self._monitor = traffic_monitor
+        self._db = db
+        self._sample_tick = 0
         self._setup_ui()
         self._connect_signals()
+        self._load_history_table()
 
     def _setup_ui(self) -> None:
         """Build monitor page layout."""
@@ -197,25 +201,24 @@ class MonitorPage(QWidget):
         layout.setSpacing(20)
 
         # Header
-        header = SectionHeader(
+        self._header = SectionHeader(
             "Bandwidth & Throughput Telemetry",
             "Continuous real-time capture of interface ingress/egress velocities and packet counters"
         )
-        layout.addWidget(header)
+        layout.addWidget(self._header)
 
         # Controls Bar
         controls_frame = QFrame()
-        controls_frame.setObjectName("card")
-        controls_frame.setStyleSheet(
-            "QFrame#card { background-color: #111827; border: 1px solid #1f293d; border-radius: 8px; }"
-        )
+        controls_frame.setObjectName("toolbarCard")
+        controls_frame.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         c_layout = QHBoxLayout(controls_frame)
-        c_layout.setContentsMargins(18, 12, 18, 12)
+        c_layout.setContentsMargins(16, 12, 16, 12)
         c_layout.setSpacing(12)
 
-        lbl = QLabel("Monitoring Target:")
-        lbl.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 700;")
-        c_layout.addWidget(lbl)
+        self._target_lbl = QLabel("Monitoring Target:")
+        self._target_lbl.setProperty("role", "muted")
+        self._target_lbl.setStyleSheet("font-size: 12px; font-weight: 700;")
+        c_layout.addWidget(self._target_lbl)
 
         self._iface_combo = QComboBox()
         self._iface_combo.addItem("All Interfaces")
@@ -226,25 +229,15 @@ class MonitorPage(QWidget):
 
         c_layout.addStretch()
 
-        self._pause_btn = QPushButton("⏸  Pause Stream")
-        self._pause_btn.setObjectName("secondary_button")
+        self._pause_btn = QPushButton("Pause Stream")
         self._pause_btn.setCursor(Qt.PointingHandCursor)
-        self._pause_btn.setStyleSheet(
-            "QPushButton#secondary_button { background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 6px 14px; border-radius: 6px; font-weight: 600; font-size: 12px; }"
-            "QPushButton#secondary_button:hover { background-color: #334155; color: #f1f5f9; }"
-        )
         self._pause_btn.clicked.connect(self._toggle_pause)
         c_layout.addWidget(self._pause_btn)
 
-        clear_btn = QPushButton("↻ Reset History")
-        clear_btn.setObjectName("secondary_button")
-        clear_btn.setCursor(Qt.PointingHandCursor)
-        clear_btn.setStyleSheet(
-            "QPushButton#secondary_button { background-color: #1e293b; color: #94a3b8; border: 1px solid #334155; padding: 6px 14px; border-radius: 6px; font-weight: 600; font-size: 12px; }"
-            "QPushButton#secondary_button:hover { background-color: #334155; color: #f1f5f9; }"
-        )
-        clear_btn.clicked.connect(self._clear_data)
-        c_layout.addWidget(clear_btn)
+        self._clear_btn = QPushButton("Reset History")
+        self._clear_btn.setCursor(Qt.PointingHandCursor)
+        self._clear_btn.clicked.connect(self._clear_data)
+        c_layout.addWidget(self._clear_btn)
 
         layout.addWidget(controls_frame)
 
@@ -295,6 +288,19 @@ class MonitorPage(QWidget):
         }
 
         layout.addLayout(stats_grid)
+
+        self._history_header = SectionHeader(
+            "Persisted Traffic History",
+            "Periodic throughput snapshots recorded to SQLite"
+        )
+        layout.addWidget(self._history_header)
+
+        self._history_table = ModernTable(["Recorded At", "Interface", "Download", "Upload", "Total RX", "Total TX"])
+        self._history_table.setSortingEnabled(False)
+        self._history_table.setFixedHeight(170)
+        self._history_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._history_table)
+
         layout.addStretch()
 
         scroll.setWidget(content)
@@ -303,11 +309,41 @@ class MonitorPage(QWidget):
         outer.addWidget(scroll)
 
     def _connect_signals(self) -> None:
-        """Connect traffic monitor signals."""
+        """Connect traffic monitor and language signals."""
         self._monitor.stats_updated.connect(self._update_stats)
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
+
+    def retranslate(self, _lang: str = "") -> None:
+        """Retranslate MonitorPage headings for active language."""
+        if not hasattr(self, "_lang_mgr"):
+            return
+        tr_k = self._lang_mgr.tr_key
+        self._header.set_text(tr_k("monitor.title"), tr_k("monitor.subtitle"))
+
+    def _load_history_table(self) -> None:
+        if not self._db or not hasattr(self, "_history_table"):
+            return
+        try:
+            from database.repository import TrafficHistoryRepository
+            iface_sel = self._iface_combo.currentText()
+            iface_arg = None if iface_sel == "All Interfaces" else iface_sel
+            rows = TrafficHistoryRepository(self._db).get_recent(limit=25, interface_name=iface_arg)
+            self._history_table.setRowCount(len(rows))
+            for idx, r in enumerate(rows):
+                self._history_table.setItem(idx, 0, QTableWidgetItem(str(r.get("recorded_at", ""))))
+                self._history_table.setItem(idx, 1, QTableWidgetItem(str(r.get("interface_name", "All"))))
+                self._history_table.setItem(idx, 2, QTableWidgetItem(format_speed(r.get("download_bps", 0.0))))
+                self._history_table.setItem(idx, 3, QTableWidgetItem(format_speed(r.get("upload_bps", 0.0))))
+                self._history_table.setItem(idx, 4, QTableWidgetItem(format_bytes(r.get("bytes_recv", 0))))
+                self._history_table.setItem(idx, 5, QTableWidgetItem(format_bytes(r.get("bytes_sent", 0))))
+        except Exception:
+            pass
 
     def _update_stats(self, stats) -> None:
-        """Update charts and labels with new traffic data."""
+        """Update charts and labels with new traffic data, persisting periodic snapshots."""
         self._download_chart.add_point(stats.download_speed)
         self._upload_chart.add_point(stats.upload_speed)
 
@@ -318,27 +354,53 @@ class MonitorPage(QWidget):
         self._card_pkts_recv.set_value(f"{stats.packets_recv:,}")
         self._card_pkts_sent.set_value(f"{stats.packets_sent:,}")
 
+        self._sample_tick += 1
+        if self._db is not None and self._sample_tick % 10 == 0:
+            try:
+                from database.repository import TrafficHistoryRepository
+                iface_sel = self._iface_combo.currentText()
+                iface_name = "All" if iface_sel == "All Interfaces" else iface_sel
+                TrafficHistoryRepository(self._db).add(
+                    interface_name=iface_name,
+                    download_bps=stats.download_speed,
+                    upload_bps=stats.upload_speed,
+                    bytes_recv=stats.bytes_recv,
+                    bytes_sent=stats.bytes_sent,
+                )
+                self._load_history_table()
+            except Exception:
+                pass
+
     def _on_interface_changed(self, index: int) -> None:
         """Handle interface selection change."""
         if index == 0:
             self._monitor.set_interface(None)
         else:
             self._monitor.set_interface(self._iface_combo.currentText())
+        self._load_history_table()
 
     def _toggle_pause(self) -> None:
         """Toggle pause/resume."""
         if self._monitor.is_paused:
             self._monitor.resume()
-            self._pause_btn.setText("⏸  Pause Stream")
+            self._pause_btn.setText("Pause Stream")
         else:
             self._monitor.pause()
-            self._pause_btn.setText("▶  Resume Stream")
+            self._pause_btn.setText("Resume Stream")
 
     def _clear_data(self) -> None:
-        """Clear chart data."""
+        """Clear chart data and persisted traffic history."""
         self._download_chart.clear()
         self._upload_chart.clear()
         self._monitor.clear_history()
+        if self._db is not None:
+            try:
+                from database.repository import TrafficHistoryRepository
+                TrafficHistoryRepository(self._db).clear()
+            except Exception:
+                pass
+        if hasattr(self, "_history_table"):
+            self._history_table.setRowCount(0)
 
     def refresh(self) -> None:
         """Refresh interface list."""

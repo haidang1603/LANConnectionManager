@@ -19,7 +19,7 @@ A comprehensive desktop application for managing and monitoring Local Area Netwo
 - Multi-method Dual-Stack discovery combining ICMP/ICMPv6 (with retries & packet loss), IPv4 ARP cache, IPv6 NDP Neighbor Cache, and configurable TCP port probing (`22, 53, 80, 443, 445, 3389`)
 - Offline MAC OUI vendor lookup (with admin-updatable `oui_vendors` table and randomized/LAA MAC detection)
 - Evidence-based device classification (`Computer`, `Server`, `Router`, `Switch`, `Printer`, `Mobile Device`, `IoT Device`, `Unknown Device`)
-- Device Details modal (`ui/dialogs/device_details_dialog.py`) with Overview, Network Addresses, Discovery Information, History, and Events tabs
+- Device Details modal (`ui/dialogs/device_details_dialog.py`) with Overview, Network Addresses, Discovery Information, History, Events, and **Resource Allocation** tabs (plus `Allocate Resources` action on the Devices page to set per-device **MB quota**, max file size, bandwidth cap, and Chat/File/TCP/UDP permissions)
 - Stale-threshold tracking (`STALE` before `OFFLINE` on missed probes) and deduplicated device history
 
 ### 🕸 Network Topology & 🔔 Alert Center (Phase 03)
@@ -56,47 +56,33 @@ A comprehensive desktop application for managing and monitoring Local Area Netwo
 - Message log with timestamps
 
 ### 💬 LAN Chat
-- TCP-based messenger for LAN
-- Host or join chat rooms
-- Username support
-- Message timestamps
-- HTML-styled chat display
+- TCP-based Dual-Stack messenger for LAN with live Online Users list (`users_updated`)
+- Host or join chat rooms with role-based moderation (mute/block/delete user for inappropriate speech), configurable **Speech Filter** forbidden-word rules (`WARN` / `MUTE` / `BLOCK`), rate limits, and blocked device IP rejection
+- Optional SQLite chat history persistence (`ChatRepository`) and in-app toast alerts for background messages
 
 ### 📁 File Transfer
-- Send/receive files over TCP
-- Chunked transfer (8KB chunks, memory efficient)
-- Progress bar with speed display
-- Auto-rename on conflict
-- Error handling for disconnections
+- Send/receive files over TCP (IPv4 & IPv6) with multi-file queue (`Browse Files` / `Send / Enqueue`)
+- Chunked transfer (8KB chunks) with Pause / Resume / Cancel controls, Token-Bucket speed limits, and persistent quotas
+- Streaming **SHA-256 integrity verification** on receive, path-traversal protection, and Transfer Queue/History table
 
 ### 📊 Network Monitor
-- Real-time download/upload speed charts (QPainter)
-- Per-interface monitoring
-- Packets sent/received counters
-- Total bytes statistics
-- Pause/Resume/Clear controls
+- Real-time download/upload speed charts (`QPainter`, Light/Dark theme-synced)
+- Per-interface monitoring, packets/bytes counters, and periodic `TrafficHistoryRepository` SQLite snapshots
+- Pause/Resume/Clear history controls
 
 ### 📋 Logs
-- Application event logging (INFO/WARNING/ERROR/DEBUG)
-- Real-time log viewer with level filtering
-- Search logs
-- Export to text file
-- Clear logs
+- Application event logging (`INFO`/`WARNING`/`ERROR`/`DEBUG`)
+- Filter by severity level, **module/user**, **date range**, and keyword search
+- Export to text/CSV and clear logs
 
-### ⚙️ Settings
-- Network: scan timeout, ports, thread count
-- Appearance: Dark/Light theme
-- Logging: log level configuration
-- Database: path display, backup
+### ⚙️ Settings & System
+- 4 organized tabs: **General & Appearance**, **Network & Scanner**, **File Transfer & Limits**, **Security & System**
+- Dark/Light theme switcher, English/Vietnamese (`EN / VI`) language selector, notification toggles, SQLite Backup Snapshot, validated **Database Restore**, Version info, and **System Health Check**
 
 ### 🛡️ LAN Administrator & Access Control (NEW)
-- **LAN Admin Dashboard**: Real-time KPI metrics (registered members, online/offline counts, active blocks, chat restricted count, active TCP sockets, LAN throughput, recent audit feed).
-- **Member Identity & RBAC**: Secure PBKDF2-HMAC-SHA256 authentication, session management, role assignment (`Administrator`, `Member`), and access revocation.
-- **Hierarchical Resource Policies**: Connection quotas, file size/bandwidth caps, protocol toggles (Chat, File Send, File Receive, TCP Client, UDP). Priority order: User Override → Group Policy → System Default.
-- **Chat Moderation**: Real-time mute/ban, dynamic client policy notification, server-side message blocking (socket-level enforcement), and sliding window rate limiting.
-- **Application-Level Blocking**: Temporary blocks (auto-expiring) and permanent blocks (persisted in SQLite across restarts); immediate server-side rejection for unauthorized authentication, chat, and file transfers.
-- **Group Management**: Default groups (`Administrators`, `Members`, `Guests`, `Restricted`) with preconfigured baseline policies.
-- **Security Audit Logs**: Tamper-resistant tracking of all administrative events, role alterations, policy overrides, and violation attempts with search and export capabilities.
+- **Authentication & Sessions**: Startup `LoginDialog` and Header **Sign Out / Switch Account** flow backed by PBKDF2-HMAC-SHA256 (`MemberService`), role-based navigation visibility, plus Account **Edit**, **Disable/Enable**, and **Delete**.
+- **LAN Admin Dashboard**: Real-time KPI metrics, active member counts, active blocks, TCP sockets, LAN throughput, and audit feed.
+- **Member Identity, RBAC & Blocking**: Hierarchical policies, chat moderation, member temporary/permanent blocking, plus application-level **Device IP Blocking** (`Block / Unblock` on the Devices page enforced by Chat & File Transfer servers).
 
 ### 🎨 Modern UI/UX Redesign & Bilingual Support (Phase 05)
 - **Design System & Theme Manager**: Centralized tokens (`ui/themes/tokens.py`), inline vector SVG icon engine (`ui/themes/icons.py`), and `ThemeManager` (`ui/themes/theme_manager.py`) supporting instant **Light / Dark** theme hot-reload with `QSettings` persistence.

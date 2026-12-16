@@ -431,12 +431,61 @@ class DatabaseManager:
             CREATE INDEX IF NOT EXISTS idx_transfer_usage_user ON transfer_usage_logs(user_id, started_at);
             CREATE INDEX IF NOT EXISTS idx_user_res_usage_key ON user_resource_usage(user_id, period_type, period_start);
             CREATE INDEX IF NOT EXISTS idx_resource_events_dedup ON resource_events(dedup_key, created_at);
+
+            -- ─── Phase 06: Device Blocking & Traffic History ─────────────
+            CREATE TABLE IF NOT EXISTS device_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER,
+                ip_address TEXT NOT NULL,
+                mac_address TEXT DEFAULT '',
+                reason TEXT DEFAULT '',
+                blocked_by TEXT DEFAULT 'admin',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT DEFAULT (datetime('now')),
+                unblocked_at TEXT,
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS traffic_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                interface_name TEXT DEFAULT 'All',
+                download_bps REAL DEFAULT 0.0,
+                upload_bps REAL DEFAULT 0.0,
+                bytes_recv INTEGER DEFAULT 0,
+                bytes_sent INTEGER DEFAULT 0,
+                recorded_at TEXT DEFAULT (datetime('now'))
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_device_blocks_ip_active ON device_blocks(ip_address, is_active);
+            CREATE INDEX IF NOT EXISTS idx_traffic_history_time ON traffic_history(recorded_at);
+
+            CREATE TABLE IF NOT EXISTS device_resource_quotas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER UNIQUE,
+                ip_address TEXT NOT NULL,
+                mac_address TEXT DEFAULT '',
+                allocated_quota_mb REAL NOT NULL DEFAULT 0.0,
+                used_bytes INTEGER NOT NULL DEFAULT 0,
+                max_file_size_mb REAL NOT NULL DEFAULT 0.0,
+                max_bandwidth_kbps INTEGER NOT NULL DEFAULT 0,
+                max_connections INTEGER NOT NULL DEFAULT 0,
+                allow_chat INTEGER NOT NULL DEFAULT 1,
+                allow_file_send INTEGER NOT NULL DEFAULT 1,
+                allow_file_receive INTEGER NOT NULL DEFAULT 1,
+                allow_tcp INTEGER NOT NULL DEFAULT 1,
+                allow_udp INTEGER NOT NULL DEFAULT 1,
+                updated_by TEXT DEFAULT 'admin',
+                updated_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_dev_quota_ip ON device_resource_quotas(ip_address);
         """)
 
         # Safe dual-stack, Phase 03, & Phase 04 schema migrations for existing databases
         self._migrate_dual_stack(cursor)
         self._migrate_phase3(cursor)
         self._migrate_phase4(cursor)
+        self._migrate_phase6(cursor)
 
         # Seed default roles, permissions, groups, and admin account
         self._seed_default_data(cursor)
@@ -539,6 +588,58 @@ class DatabaseManager:
                             shutil.copy2(self.db_path, bak_path)
                         except OSError as exc:
                             logger.warning("Could not create pre-Phase 04 backup: %s", exc)
+
+    def _migrate_phase6(self, cursor: sqlite3.Cursor) -> None:
+        """Ensure Phase 06 device_blocks and traffic_history tables exist."""
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER,
+                ip_address TEXT NOT NULL,
+                mac_address TEXT DEFAULT '',
+                reason TEXT DEFAULT '',
+                blocked_by TEXT DEFAULT 'admin',
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT DEFAULT (datetime('now')),
+                unblocked_at TEXT,
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE SET NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS traffic_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                interface_name TEXT DEFAULT 'All',
+                download_bps REAL DEFAULT 0.0,
+                upload_bps REAL DEFAULT 0.0,
+                bytes_recv INTEGER DEFAULT 0,
+                bytes_sent INTEGER DEFAULT 0,
+                recorded_at TEXT DEFAULT (datetime('now'))
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_device_blocks_ip_active ON device_blocks(ip_address, is_active)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_traffic_history_time ON traffic_history(recorded_at)")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS device_resource_quotas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER UNIQUE,
+                ip_address TEXT NOT NULL,
+                mac_address TEXT DEFAULT '',
+                allocated_quota_mb REAL NOT NULL DEFAULT 0.0,
+                used_bytes INTEGER NOT NULL DEFAULT 0,
+                max_file_size_mb REAL NOT NULL DEFAULT 0.0,
+                max_bandwidth_kbps INTEGER NOT NULL DEFAULT 0,
+                max_connections INTEGER NOT NULL DEFAULT 0,
+                allow_chat INTEGER NOT NULL DEFAULT 1,
+                allow_file_send INTEGER NOT NULL DEFAULT 1,
+                allow_file_receive INTEGER NOT NULL DEFAULT 1,
+                allow_tcp INTEGER NOT NULL DEFAULT 1,
+                allow_udp INTEGER NOT NULL DEFAULT 1,
+                updated_by TEXT DEFAULT 'admin',
+                updated_at TEXT DEFAULT (datetime('now')),
+                FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+            )
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_dev_quota_ip ON device_resource_quotas(ip_address)")
 
     def _seed_default_data(self, cursor: sqlite3.Cursor) -> None:
         """Seed initial roles, permissions, groups, and default accounts if not present."""
@@ -731,9 +832,68 @@ class DatabaseManager:
         """
         try:
             import shutil
+            conn = self.get_connection()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.commit()
             shutil.copy2(self.db_path, backup_path)
             logger.info("Database backed up to %s", backup_path)
             return True
         except Exception as e:
             logger.error("Database backup failed: %s", e)
+            return False
+
+    def restore(self, backup_path: str) -> bool:
+        """Safely restore SQLite database from a validated backup file.
+
+        Creates a pre-restore safety backup before replacing the active DB,
+        and runs migrations so restored older schemas stay compatible.
+        """
+        import os
+        import shutil
+
+        src = Path(backup_path)
+        if not src.is_file():
+            logger.error("Restore failed: backup file not found: %s", backup_path)
+            return False
+
+        # Validate SQLite integrity before replacing current database
+        check_conn = None
+        try:
+            check_conn = sqlite3.connect(str(src), timeout=5.0)
+            res = check_conn.execute("PRAGMA integrity_check").fetchone()
+            if not res or str(res[0]).lower() != "ok":
+                logger.error("Restore rejected: backup failed integrity check (%s)", res)
+                return False
+        except Exception as e:
+            logger.error("Restore rejected: invalid SQLite backup (%s): %s", backup_path, e)
+            return False
+        finally:
+            if check_conn is not None:
+                try:
+                    check_conn.close()
+                except Exception:
+                    pass
+
+        try:
+            db_file = Path(self.db_path)
+            self.close()
+
+            if db_file.exists():
+                pre_restore = Path(f"{self.db_path}.pre_restore.bak")
+                shutil.copy2(str(db_file), str(pre_restore))
+
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{self.db_path}{suffix}")
+                if sidecar.exists():
+                    try:
+                        os.remove(sidecar)
+                    except OSError:
+                        pass
+
+            shutil.copy2(str(src), str(db_file))
+            self._init_database()
+            logger.info("Database restored successfully from %s", backup_path)
+            return True
+        except Exception as e:
+            logger.error("Database restore failed: %s", e)
             return False

@@ -193,8 +193,13 @@ class TopologyPage(QWidget):
         insp_layout.addWidget(insp_title)
 
         self._summary_label = QLabel("Nodes: 0 | Edges: 0")
-        self._summary_label.setStyleSheet("color: #94A3B8;")
+        self._summary_label.setProperty("role", "muted")
         insp_layout.addWidget(self._summary_label)
+
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
 
         self._inspector_text = QTextEdit()
         self._inspector_text.setReadOnly(True)
@@ -209,6 +214,10 @@ class TopologyPage(QWidget):
 
         body.addWidget(inspector, 1)
         layout.addLayout(body, 1)
+
+    def retranslate(self, _lang: str = "") -> None:
+        if hasattr(self, "_lang_mgr") and hasattr(self, "_scene"):
+            pass
 
     def refresh(self) -> None:
         ip_txt = self._ip_filter.currentText()

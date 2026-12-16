@@ -17,6 +17,8 @@ from database.database import DatabaseManager
 from services.device_service import DeviceService
 from services.connection_service import ConnectionService
 from services.monitoring_service import MonitoringService
+from services.member_service import MemberService
+from services.block_service import BlockManagementService
 from network.traffic_monitor import TrafficMonitor
 
 from ui.components import AppSidebar, NotificationToast
@@ -47,7 +49,7 @@ class ToastNotification(NotificationToast):
 class MainWindow(QMainWindow):
     """Main application window with collapsible sidebar navigation and theme management."""
 
-    def __init__(self):
+    def __init__(self, authenticated_member=None, session_token: Optional[str] = None):
         super().__init__()
         self.setWindowTitle("LAN Connection Manager")
         self.setMinimumSize(1100, 680)
@@ -58,7 +60,18 @@ class MainWindow(QMainWindow):
         self.device_service = DeviceService(self.db)
         self.connection_service = ConnectionService(self.db)
         self.monitoring_service = MonitoringService(self.db)
+        self.member_service = MemberService(self.db)
+        self.block_service = BlockManagementService(self.db)
         self.traffic_monitor = TrafficMonitor()
+
+        # Authenticated session (falls back cleanly to default admin when instantiated in tests)
+        self._current_member = authenticated_member
+        if self._current_member is None:
+            try:
+                self._current_member = self.member_service.get_member_by_username("admin")
+            except Exception:
+                self._current_member = None
+        self._session_token = session_token
 
         # Centralized ThemeManager & LanguageManager
         self._theme_mgr = get_theme_manager(config.theme)
@@ -113,11 +126,14 @@ class MainWindow(QMainWindow):
         content_layout.setSpacing(0)
 
         # Top Header Bar
-        self._header = AppHeader(current_user="admin", user_role="Administrator")
+        uname = getattr(self._current_member, "username", "admin") if self._current_member else "admin"
+        urole = getattr(self._current_member, "role_name", "Administrator") if self._current_member else "Administrator"
+        self._header = AppHeader(current_user=uname, user_role=urole)
         self._header.refresh_clicked.connect(self._refresh_current_page)
         self._header.theme_toggled.connect(self._toggle_theme)
         self._header.scan_requested.connect(self._on_quick_scan)
         self._header.alerts_clicked.connect(lambda: self._navigate("alerts"))
+        self._header.logout_clicked.connect(self._handle_logout)
         content_layout.addWidget(self._header)
 
         # Stacked widget for pages
@@ -127,8 +143,15 @@ class MainWindow(QMainWindow):
         self._pages: dict[str, QWidget] = {}
 
         # Create pages
+        self._pages['connections'] = ConnectionsPage(
+            self.connection_service, self.monitoring_service, db=self.db
+        )
         self._pages['dashboard'] = DashboardPage(
-            self.device_service, self.monitoring_service, self.traffic_monitor
+            self.device_service,
+            self.monitoring_service,
+            self.traffic_monitor,
+            service_status_provider=self._pages['connections'].get_service_statuses,
+            transfer_count_provider=self._pages['connections'].active_transfer_count,
         )
         self._pages['admin'] = AdminPage(
             self.db, self.device_service, self.monitoring_service, self.traffic_monitor
@@ -136,16 +159,15 @@ class MainWindow(QMainWindow):
         self._pages['devices'] = DevicesPage(self.device_service, self.db)
         self._pages['topology'] = TopologyPage(self.db)
         self._pages['alerts'] = AlertsPage(self.db)
-        self._pages['connections'] = ConnectionsPage(
-            self.connection_service, self.monitoring_service, db=self.db
-        )
         self._pages['utilities'] = UtilitiesPage()
-        self._pages['monitor'] = MonitorPage(self.traffic_monitor)
+        self._pages['monitor'] = MonitorPage(self.traffic_monitor, db=self.db)
         self._pages['logs'] = LogsPage(self.monitoring_service)
         self._pages['settings'] = SettingsPage(self.db)
 
         for page in self._pages.values():
             self._stack.addWidget(page)
+
+        self._apply_role_access()
 
         content_layout.addWidget(self._stack, 1)
         main_layout.addWidget(content_area, 1)
@@ -306,6 +328,41 @@ class MainWindow(QMainWindow):
             pass
 
         logger.info("Theme changed to %s", self._current_theme)
+
+    def _apply_role_access(self) -> None:
+        """Enable or restrict admin navigation based on active user role."""
+        if not self._current_member:
+            return
+        is_admin = getattr(self._current_member, "role_id", 2) == 1
+        admin_btn = self._nav_buttons.get("admin")
+        if admin_btn is not None:
+            admin_btn.setVisible(is_admin)
+        conn_page = self._pages.get("connections")
+        if conn_page and hasattr(conn_page, "set_current_user"):
+            conn_page.set_current_user(self._current_member)
+        if not is_admin and self._current_page_key == "admin":
+            self._navigate("dashboard")
+
+    def _handle_logout(self) -> None:
+        """Sign out the current user and prompt LoginDialog to switch accounts."""
+        from ui.dialogs.admin_dialogs import LoginDialog
+        if self._session_token:
+            try:
+                self.member_service.logout(self._session_token)
+            except Exception:
+                pass
+            self._session_token = None
+
+        dlg = LoginDialog(self.member_service, parent=self)
+        if dlg.exec() and dlg.authenticated_member is not None:
+            self._current_member = dlg.authenticated_member
+            self._session_token = dlg.session_token
+            uname = self._current_member.username
+            urole = self._current_member.role_name or "Member"
+            self._header.set_user(uname, urole)
+            self._apply_role_access()
+            self.monitoring_service.log_event("INFO", "auth", f"User switched session to '{uname}'")
+            self._show_toast(f"Signed in as {uname} ({urole})", "success")
 
     def _show_toast(self, message: str, toast_type: str = "info") -> None:
         """Show a toast notification.

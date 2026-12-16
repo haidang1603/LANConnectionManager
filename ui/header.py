@@ -19,6 +19,7 @@ class AppHeader(QFrame):
     scan_requested = Signal()
     alerts_clicked = Signal()
     language_toggled = Signal()
+    logout_clicked = Signal()
 
     def __init__(self, current_user: str = "admin", user_role: str = "Administrator", parent: QWidget | None = None):
         super().__init__(parent)
@@ -136,12 +137,21 @@ class AppHeader(QFrame):
         self._user_name_lbl.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
         u_layout.addWidget(self._user_name_lbl)
 
-        role_badge = StatusBadge(
+        self._role_badge = StatusBadge(
             user_role,
             "ADMIN" if user_role.lower() == "administrator" else "MEMBER",
             parent=self._user_pill,
         )
-        u_layout.addWidget(role_badge)
+        u_layout.addWidget(self._role_badge)
+
+        self._logout_btn = QPushButton("Sign Out", self._user_pill)
+        self._logout_btn.setProperty("variant", "ghost")
+        self._logout_btn.setFixedHeight(24)
+        self._logout_btn.setStyleSheet("font-size: 11px; padding: 2px 8px;")
+        self._logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._logout_btn.setToolTip("Sign out or switch user account")
+        self._logout_btn.clicked.connect(self.logout_clicked.emit)
+        u_layout.addWidget(self._logout_btn)
 
         layout.addWidget(self._user_pill)
 
@@ -164,6 +174,12 @@ class AppHeader(QFrame):
         self._theme_btn.setToolTip(self._lang_mgr.tr_key("header.theme_tip"))
         self._lang_btn.setText(self._lang_mgr.current_language.upper())
         self._lang_btn.setToolTip(self._lang_mgr.tr_key("header.lang_tip"))
+
+    def set_user(self, username: str, user_role: str = "Member") -> None:
+        """Update active signed-in username and role badge."""
+        self._user_name_lbl.setText(username or "guest")
+        badge_type = "ADMIN" if (user_role or "").lower() == "administrator" else "MEMBER"
+        self._role_badge.set_status(user_role or "Member", badge_type)
 
     def set_title(self, title: str, breadcrumb: str = "LAN COMMAND CONSOLE") -> None:
         """Update displayed title and category breadcrumb."""

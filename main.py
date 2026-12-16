@@ -12,6 +12,8 @@ from PySide6.QtGui import QFont
 from app.config import config
 from utils.logger import setup_logging
 from database.database import DatabaseManager
+from services.member_service import MemberService
+from ui.dialogs.admin_dialogs import LoginDialog
 from ui.main_window import MainWindow
 
 
@@ -53,9 +55,20 @@ def main():
     font = QFont("Segoe UI", 10)
     app.setFont(font)
 
+    # Authenticate user unless explicitly skipped for automated tooling
+    auth_member = None
+    session_token = None
+    if os.environ.get("LCM_SKIP_LOGIN", "").strip() not in ("1", "true", "yes"):
+        login_dlg = LoginDialog(MemberService(db))
+        if not login_dlg.exec():
+            logger.info("User cancelled sign-in; exiting cleanly")
+            sys.exit(0)
+        auth_member = login_dlg.authenticated_member
+        session_token = login_dlg.session_token
+
     # Create and show main window
     try:
-        window = MainWindow()
+        window = MainWindow(authenticated_member=auth_member, session_token=session_token)
         window.show()
         logger.info("Application window displayed")
     except Exception as e:

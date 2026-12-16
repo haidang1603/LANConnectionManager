@@ -100,6 +100,17 @@ class MemberService:
             )
             return False, "Invalid username or password.", None, None
 
+        # Check if member is disabled
+        if (member.status or "").upper() == "DISABLED":
+            self.audit_service.log_event(
+                actor_name=username,
+                target_name=username,
+                action="AUTH_REJECTED",
+                reason="Account disabled",
+                result="FAILED"
+            )
+            return False, "Account is disabled by administrator.", None, None
+
         # Check if member is blocked
         if self.block_repo.is_member_blocked(member.id):
             active_block = self.block_repo.get_active_block(member.id)
@@ -259,3 +270,106 @@ class MemberService:
             "blocked": self.member_repo.count_blocked(),
             "chat_restricted": self.member_repo.count_chat_restricted()
         }
+
+    def edit_member(
+        self,
+        actor_name: str,
+        member_id: int,
+        display_name: Optional[str] = None,
+        new_password: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """Edit an existing member's display name, optional password, or status."""
+        member = self.member_repo.get_by_id(member_id)
+        if not member:
+            return False, f"Member ID {member_id} not found."
+
+        old_summary = f"name={member.display_name}, status={member.status}"
+        if display_name is not None and display_name.strip():
+            member.display_name = display_name.strip()
+        if status is not None and status.strip():
+            new_st = status.strip().upper()
+            if member.username == "admin" and new_st == "DISABLED":
+                return False, "Cannot disable the primary Administrator account."
+            member.status = new_st
+
+        self.member_repo.update(member)
+
+        if new_password:
+            if len(new_password) < 4:
+                return False, "Password must be at least 4 characters."
+            pw_hash, salt = self.hash_password(new_password)
+            self.member_repo.update_password(member_id, pw_hash, salt)
+
+        self.audit_service.log_event(
+            actor_name=actor_name,
+            target_name=member.username,
+            action="EDIT_MEMBER",
+            old_value=old_summary,
+            new_value=f"name={member.display_name}, status={member.status}",
+            reason="Administrator updated account details",
+            result="SUCCESS",
+        )
+        return True, f"Member '{member.username}' updated successfully."
+
+    def set_member_disabled(
+        self,
+        actor_name: str,
+        member_id: int,
+        disabled: bool,
+        reason: str = "",
+    ) -> Tuple[bool, str]:
+        """Disable or enable a member account and revoke active sessions when disabled."""
+        member = self.member_repo.get_by_id(member_id)
+        if not member:
+            return False, f"Member ID {member_id} not found."
+        if disabled and member.username == "admin":
+            return False, "Cannot disable the primary Administrator account."
+
+        old_status = member.status
+        new_status = "DISABLED" if disabled else "OFFLINE"
+        self.member_repo.update_status(member_id, new_status)
+        if disabled:
+            self.session_repo.delete_for_member(member_id)
+
+        self.audit_service.log_event(
+            actor_name=actor_name,
+            target_name=member.username,
+            action="DISABLE_MEMBER" if disabled else "ENABLE_MEMBER",
+            old_value=old_status,
+            new_value=new_status,
+            reason=reason or ("Account disabled" if disabled else "Account enabled"),
+            result="SUCCESS",
+        )
+        state_word = "disabled" if disabled else "enabled"
+        return True, f"Member '{member.username}' has been {state_word}."
+
+    def delete_member(
+        self,
+        actor_name: str,
+        member_id: int,
+        reason: str = "",
+    ) -> Tuple[bool, str]:
+        """Delete a non-primary member account safely."""
+        member = self.member_repo.get_by_id(member_id)
+        if not member:
+            return False, f"Member ID {member_id} not found."
+        if member.username == "admin":
+            return False, "Cannot delete the primary Administrator account."
+        if member.username == actor_name:
+            return False, "Cannot delete your own currently active account."
+
+        deleted = self.member_repo.delete(member_id)
+        if not deleted:
+            return False, f"Failed to delete member '{member.username}'."
+
+        self.audit_service.log_event(
+            actor_name=actor_name,
+            target_name=member.username,
+            action="DELETE_MEMBER",
+            old_value=member.username,
+            new_value="DELETED",
+            reason=reason or "Administrator deleted member account",
+            result="SUCCESS",
+        )
+        return True, f"Member '{member.username}' deleted."

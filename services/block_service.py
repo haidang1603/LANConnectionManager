@@ -4,7 +4,7 @@ from typing import List, Optional, Tuple
 from datetime import datetime, timedelta
 
 from database.database import DatabaseManager
-from database.repository import BlockRepository, MemberRepository
+from database.repository import BlockRepository, DeviceBlockRepository, MemberRepository
 from database.models import MemberBlock
 from services.audit_service import AuditService
 
@@ -12,11 +12,12 @@ logger = logging.getLogger(__name__)
 
 
 class BlockManagementService:
-    """Service to handle application-level member blocks (Temporary and Permanent)."""
+    """Service to handle application-level member and device blocks."""
 
     def __init__(self, db: DatabaseManager, audit_service: Optional[AuditService] = None):
         self.db = db
         self.block_repo = BlockRepository(db)
+        self.device_block_repo = DeviceBlockRepository(db)
         self.member_repo = MemberRepository(db)
         self.audit_service = audit_service or AuditService(db)
 
@@ -123,3 +124,63 @@ class BlockManagementService:
     def get_all_blocks(self, active_only: bool = True) -> List[MemberBlock]:
         """Retrieve all blocks."""
         return self.block_repo.get_all_blocks(active_only=active_only)
+
+    # ─── Application-Level Device / IP Blocking ─────────────────────────────
+
+    def block_device(
+        self,
+        actor_name: str,
+        ip_address: str,
+        mac_address: str = "",
+        device_id: Optional[int] = None,
+        reason: str = "",
+    ) -> Tuple[bool, str]:
+        """Block a device IP from application-level LAN services (Chat / File Transfer)."""
+        clean_ip = (ip_address or "").strip()
+        if not clean_ip:
+            return False, "IP address is required to block a device."
+        if clean_ip in ("127.0.0.1", "::1"):
+            return False, "Cannot block localhost loopback address."
+
+        self.device_block_repo.block_device(
+            ip_address=clean_ip,
+            mac_address=mac_address,
+            device_id=device_id,
+            reason=reason or "Blocked by administrator",
+            blocked_by=actor_name,
+        )
+        self.audit_service.log_event(
+            actor_name=actor_name,
+            target_name=clean_ip,
+            action="BLOCK_DEVICE",
+            old_value="ALLOWED",
+            new_value="BLOCKED",
+            reason=reason or "Application-level device block",
+            result="SUCCESS",
+        )
+        return True, f"Device {clean_ip} blocked from LAN application services."
+
+    def unblock_device(self, actor_name: str, ip_address: str, reason: str = "") -> Tuple[bool, str]:
+        """Unblock a previously blocked device IP."""
+        clean_ip = (ip_address or "").strip()
+        if not clean_ip:
+            return False, "IP address is required."
+        self.device_block_repo.unblock_device(clean_ip)
+        self.audit_service.log_event(
+            actor_name=actor_name,
+            target_name=clean_ip,
+            action="UNBLOCK_DEVICE",
+            old_value="BLOCKED",
+            new_value="ALLOWED",
+            reason=reason or "Administrator unblocked device",
+            result="SUCCESS",
+        )
+        return True, f"Device {clean_ip} has been unblocked."
+
+    def is_device_blocked(self, ip_address: str) -> bool:
+        """Check whether an IP address is blocked at the application level."""
+        return self.device_block_repo.is_ip_blocked((ip_address or "").strip())
+
+    def get_blocked_devices(self) -> List[dict]:
+        """Return all active device IP blocks."""
+        return self.device_block_repo.get_active_blocks()
