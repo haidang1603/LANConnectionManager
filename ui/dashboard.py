@@ -432,6 +432,39 @@ class DashboardPage(QWidget):
         self._bytes_sent_card.set_subtitle(tr("dashboard.total_sent_sub"))
         self._events_header.set_text(tr("dashboard.activity_title"), tr("dashboard.activity_sub"))
         self._actions_header.set_text(tr("dashboard.quick_ops_title"), tr("dashboard.quick_ops_sub"))
+        if hasattr(self, "_transfers_card"):
+            self._transfers_card.set_title(tr("dashboard.active_transfers"))
+            self._transfers_card.set_subtitle(tr("dashboard.active_transfers_sub"))
+        if hasattr(self, "_services_lbl"):
+            self._services_lbl.setText(tr("dashboard.net_services"))
+        if hasattr(self, "_tcp_card"):
+            self._tcp_card.set_title(tr("dashboard.tcp_sockets"))
+            self._tcp_card.set_subtitle(tr("dashboard.tcp_sockets_sub"))
+            self._udp_card.set_title(tr("dashboard.udp_sockets"))
+            self._udp_card.set_subtitle(tr("dashboard.udp_sockets_sub"))
+            self._pkts_sent_card.set_title(tr("dashboard.packets_sent"))
+            self._pkts_sent_card.set_subtitle(tr("dashboard.packets_sent_sub"))
+            self._pkts_recv_card.set_title(tr("dashboard.packets_recv"))
+            self._pkts_recv_card.set_subtitle(tr("dashboard.packets_recv_sub"))
+        if hasattr(self, "_recent_dev_header"):
+            self._recent_dev_header.set_text(
+                tr("dashboard.recent_devices_title"),
+                tr("dashboard.recent_devices_sub"),
+            )
+        if hasattr(self, "_recent_devices_table"):
+            self._recent_devices_table.setHorizontalHeaderLabels([
+                tr("dashboard.col_ip"),
+                tr("dashboard.col_hostname"),
+                tr("dashboard.col_device_type"),
+                tr("dashboard.col_discovery"),
+                tr("dashboard.col_status"),
+            ])
+        if hasattr(self, "_events_table"):
+            self._events_table.setHorizontalHeaderLabels([
+                tr("logs.col_ts"),
+                tr("logs.col_sev"),
+                tr("logs.col_msg"),
+            ])
         for tr_key, btn in self._quick_action_btns:
             btn.setText(tr(tr_key))
 
@@ -589,3 +622,17 @@ class DashboardPage(QWidget):
                     self._recent_devices_table.setCellWidget(r_idx, 4, StatusBadge(st, st))
         except Exception as e:
             logger.debug("Dashboard recent devices error: %s", e)
+
+    def cleanup(self) -> None:
+        """Stop auto-refresh timer and detach singleton signals cleanly."""
+        if hasattr(self, "_refresh_timer") and self._refresh_timer.isActive():
+            self._refresh_timer.stop()
+        from app.i18n import get_language_manager
+        for mgr, sig_name, slot in (
+            (self._theme_mgr, "theme_changed", self._apply_chart_theme),
+            (get_language_manager(), "language_changed", self.retranslate),
+        ):
+            try:
+                getattr(mgr, sig_name).disconnect(slot)
+            except (RuntimeError, TypeError):
+                pass

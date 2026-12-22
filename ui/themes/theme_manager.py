@@ -526,6 +526,75 @@ QFrame#chatBubblePeer {{
     border-radius: {r_lg}px;
 }}
 
+/* ─── Segmented Navigation Bar ─── */
+QFrame#segmentedNav {{
+    background-color: {tokens.elevated_surface};
+    border: 1px solid {tokens.border};
+    border-radius: {r_lg}px;
+}}
+
+QPushButton#segmentedNavBtn {{
+    background-color: transparent;
+    color: {tokens.text_secondary};
+    border: 1px solid transparent;
+    border-radius: {r_md}px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 500;
+}}
+
+QPushButton#segmentedNavBtn:hover {{
+    background-color: {tokens.hover_surface};
+    color: {tokens.text_primary};
+    border: 1px solid {tokens.border};
+}}
+
+QPushButton#segmentedNavBtn:pressed {{
+    background-color: {tokens.selected_surface};
+}}
+
+QPushButton#segmentedNavBtn:checked {{
+    background-color: {tokens.surface};
+    color: {tokens.primary};
+    border: 1px solid {tokens.primary};
+    font-weight: 600;
+}}
+
+QPushButton#segmentedNavBtn:disabled {{
+    background-color: transparent;
+    color: {tokens.text_muted};
+    border: 1px solid transparent;
+}}
+
+/* ─── Banners & Chips ─── */
+QFrame#warningBanner, QLabel#warningBanner {{
+    background-color: {tokens.danger_subtle};
+    color: {tokens.danger};
+    border: 1px solid {tokens.danger};
+    border-radius: {r_md}px;
+    padding: 8px 12px;
+    font-weight: 600;
+}}
+
+QFrame#sessionStrip {{
+    background-color: {tokens.elevated_surface};
+    border: 1px solid {tokens.border};
+    border-radius: {r_md}px;
+}}
+
+QFrame#localIpChip {{
+    background-color: {tokens.elevated_surface};
+    border: 1px solid {tokens.border};
+    border-radius: {r_md}px;
+}}
+
+QLabel#localIpChipLabel {{
+    color: {tokens.text_secondary};
+    font-family: {mono_family};
+    font-size: 12px;
+    font-weight: 600;
+}}
+
 /* ─── ToolTip ─── */
 QToolTip {{
     background-color: {tokens.elevated_surface};

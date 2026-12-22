@@ -92,9 +92,10 @@ class SettingsPage(QWidget):
         app_form.setSpacing(12)
 
         self._theme_combo = QComboBox()
-        self._theme_combo.addItems(["dark", "light"])
+        self._theme_combo.addItem(self._lang_mgr.tr_key("settings.theme_dark"), "dark")
+        self._theme_combo.addItem(self._lang_mgr.tr_key("settings.theme_light"), "light")
         self._theme_combo.setFixedWidth(160)
-        self._theme_combo.currentTextChanged.connect(self._on_theme_changed)
+        self._theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         from ui.themes import get_theme_manager
         get_theme_manager().theme_changed.connect(self._sync_theme_combo)
         self._theme_label = QLabel(self._lang_mgr.tr_key("settings.active_theme"))
@@ -110,11 +111,13 @@ class SettingsPage(QWidget):
 
         self._toasts_chk = QCheckBox("Enable in-app toast notifications")
         self._toasts_chk.setChecked(True)
-        app_form.addRow("Notifications:", self._toasts_chk)
+        self._notif_label = QLabel("Notifications:")
+        app_form.addRow(self._notif_label, self._toasts_chk)
 
         self._chat_history_chk = QCheckBox("Persist LAN Chat messages in SQLite history")
         self._chat_history_chk.setChecked(True)
-        app_form.addRow("LAN Chat:", self._chat_history_chk)
+        self._chat_label = QLabel("LAN Chat:")
+        app_form.addRow(self._chat_label, self._chat_history_chk)
 
         app_card_layout.addLayout(app_form)
         app_v.addWidget(app_card)
@@ -156,40 +159,46 @@ class SettingsPage(QWidget):
         self._scan_timeout.setValue(1)
         self._scan_timeout.setSuffix(" sec")
         self._scan_timeout.setFixedWidth(160)
-        net_form.addRow("Scan Timeout:", self._scan_timeout)
+        self._lbl_scan_timeout = QLabel("Scan Timeout:")
+        net_form.addRow(self._lbl_scan_timeout, self._scan_timeout)
 
         self._default_port = QSpinBox()
         self._default_port.setRange(1, 65535)
         self._default_port.setValue(5000)
         self._default_port.setFixedWidth(160)
-        net_form.addRow("Default TCP Port:", self._default_port)
+        self._lbl_default_port = QLabel("Default TCP Port:")
+        net_form.addRow(self._lbl_default_port, self._default_port)
 
         self._udp_port = QSpinBox()
         self._udp_port.setRange(1, 65535)
         self._udp_port.setValue(5001)
         self._udp_port.setFixedWidth(160)
-        net_form.addRow("Default UDP Port:", self._udp_port)
+        self._lbl_udp_port = QLabel("Default UDP Port:")
+        net_form.addRow(self._lbl_udp_port, self._udp_port)
 
         self._scan_threads = QSpinBox()
         self._scan_threads.setRange(10, 200)
         self._scan_threads.setValue(50)
         self._scan_threads.setSuffix(" threads")
         self._scan_threads.setFixedWidth(160)
-        net_form.addRow("Concurrent Scan Threads:", self._scan_threads)
+        self._lbl_scan_threads = QLabel("Concurrent Scan Threads:")
+        net_form.addRow(self._lbl_scan_threads, self._scan_threads)
 
         self._discovery_interval = QSpinBox()
         self._discovery_interval.setRange(10, 3600)
         self._discovery_interval.setValue(60)
         self._discovery_interval.setSuffix(" sec")
         self._discovery_interval.setFixedWidth(160)
-        net_form.addRow("Discovery Interval:", self._discovery_interval)
+        self._lbl_discovery_interval = QLabel("Discovery Interval:")
+        net_form.addRow(self._lbl_discovery_interval, self._discovery_interval)
 
         self._stale_threshold = QSpinBox()
         self._stale_threshold.setRange(1, 20)
         self._stale_threshold.setValue(3)
         self._stale_threshold.setSuffix(" missed probes")
         self._stale_threshold.setFixedWidth(160)
-        net_form.addRow("Device Stale Threshold:", self._stale_threshold)
+        self._lbl_stale_threshold = QLabel("Device Stale Threshold:")
+        net_form.addRow(self._lbl_stale_threshold, self._stale_threshold)
 
         net_card_layout.addLayout(net_form)
         net_v.addWidget(net_card)
@@ -231,36 +240,41 @@ class SettingsPage(QWidget):
         self._max_upload_mb.setValue(100)
         self._max_upload_mb.setSuffix(" MB")
         self._max_upload_mb.setFixedWidth(160)
-        ft_form.addRow("Max Upload Size:", self._max_upload_mb)
+        self._lbl_max_upload_mb = QLabel("Max Upload Size:")
+        ft_form.addRow(self._lbl_max_upload_mb, self._max_upload_mb)
 
         self._max_upload_kbps = QSpinBox()
         self._max_upload_kbps.setRange(0, 1000000)
         self._max_upload_kbps.setValue(0)
         self._max_upload_kbps.setSuffix(" KB/s (0=unlimited)")
         self._max_upload_kbps.setFixedWidth(200)
-        ft_form.addRow("Max Upload Speed:", self._max_upload_kbps)
+        self._lbl_max_upload_kbps = QLabel("Max Upload Speed:")
+        ft_form.addRow(self._lbl_max_upload_kbps, self._max_upload_kbps)
 
         self._max_download_kbps = QSpinBox()
         self._max_download_kbps.setRange(0, 1000000)
         self._max_download_kbps.setValue(0)
         self._max_download_kbps.setSuffix(" KB/s (0=unlimited)")
         self._max_download_kbps.setFixedWidth(200)
-        ft_form.addRow("Max Download Speed:", self._max_download_kbps)
+        self._lbl_max_download_kbps = QLabel("Max Download Speed:")
+        ft_form.addRow(self._lbl_max_download_kbps, self._max_download_kbps)
 
         self._daily_quota_mb = QSpinBox()
         self._daily_quota_mb.setRange(0, 102400)
         self._daily_quota_mb.setValue(1024)
         self._daily_quota_mb.setSuffix(" MB (0=unlimited)")
         self._daily_quota_mb.setFixedWidth(200)
-        ft_form.addRow("Default Daily Quota:", self._daily_quota_mb)
+        self._lbl_daily_quota_mb = QLabel("Default Daily Quota:")
+        ft_form.addRow(self._lbl_daily_quota_mb, self._daily_quota_mb)
 
         dir_row = QHBoxLayout()
         self._download_dir_edit = QLineEdit(str(Path.home() / "Downloads"))
         dir_row.addWidget(self._download_dir_edit, 1)
-        dir_browse_btn = QPushButton("Browse...")
-        dir_browse_btn.clicked.connect(self._browse_download_dir)
-        dir_row.addWidget(dir_browse_btn)
-        ft_form.addRow("Receive Directory:", dir_row)
+        self._dir_browse_btn = QPushButton("Browse...")
+        self._dir_browse_btn.clicked.connect(self._browse_download_dir)
+        dir_row.addWidget(self._dir_browse_btn)
+        self._lbl_receive_dir = QLabel("Receive Directory:")
+        ft_form.addRow(self._lbl_receive_dir, dir_row)
 
         ft_layout.addLayout(ft_form)
         ft_v.addWidget(ft_card)
@@ -302,14 +316,16 @@ class SettingsPage(QWidget):
         self._session_timeout_min.setValue(1440)
         self._session_timeout_min.setSuffix(" min")
         self._session_timeout_min.setFixedWidth(160)
-        sec_form.addRow("Session Timeout:", self._session_timeout_min)
+        self._lbl_session_timeout = QLabel("Session Timeout:")
+        sec_form.addRow(self._lbl_session_timeout, self._session_timeout_min)
 
         self._min_pw_len = QSpinBox()
         self._min_pw_len.setRange(4, 64)
         self._min_pw_len.setValue(6)
         self._min_pw_len.setSuffix(" chars")
         self._min_pw_len.setFixedWidth(160)
-        sec_form.addRow("Min Password Length:", self._min_pw_len)
+        self._lbl_min_pw_len = QLabel("Min Password Length:")
+        sec_form.addRow(self._lbl_min_pw_len, self._min_pw_len)
 
         sec_layout.addLayout(sec_form)
         sys_v.addWidget(sec_card)
@@ -334,11 +350,13 @@ class SettingsPage(QWidget):
         self._db_path_label = QLabel(str(db_path_val))
         self._db_path_label.setProperty("role", "mono")
         self._db_path_label.setStyleSheet("font-size: 12px;")
-        db_form.addRow("Database Path:", self._db_path_label)
+        self._lbl_db_path = QLabel("Database Path:")
+        db_form.addRow(self._lbl_db_path, self._db_path_label)
 
         self._version_label = QLabel(f"{config.app_name} v{config.app_version}")
         self._version_label.setProperty("role", "mono")
-        db_form.addRow("Application Version:", self._version_label)
+        self._lbl_app_version = QLabel("Application Version:")
+        db_form.addRow(self._lbl_app_version, self._version_label)
 
         db_btns = QHBoxLayout()
         self._backup_btn = QPushButton(self._lang_mgr.tr_key("settings.backup_btn"))
@@ -357,12 +375,15 @@ class SettingsPage(QWidget):
         self._health_btn.clicked.connect(self._run_health_check)
         db_btns.addWidget(self._health_btn)
         db_btns.addStretch()
-        db_form.addRow("Database & Diagnostics:", db_btns)
+        self._lbl_db_actions = QLabel("Database & Diagnostics:")
+        db_form.addRow(self._lbl_db_actions, db_btns)
 
+        self._health_checked = False
         self._health_label = QLabel("Health status: Not checked yet")
         self._health_label.setProperty("role", "muted")
         self._health_label.setWordWrap(True)
-        db_form.addRow("System Health:", self._health_label)
+        self._lbl_sys_health = QLabel("System Health:")
+        db_form.addRow(self._lbl_sys_health, self._health_label)
 
         db_card_layout.addLayout(db_form)
         sys_v.addWidget(db_card)
@@ -392,7 +413,7 @@ class SettingsPage(QWidget):
         outer.addLayout(actions_row)
 
     def _browse_download_dir(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Select Receive Directory")
+        folder = QFileDialog.getExistingDirectory(self, self._lang_mgr.tr_key("settings.dlg_select_dir"))
         if folder:
             self._download_dir_edit.setText(folder)
 
@@ -423,7 +444,7 @@ class SettingsPage(QWidget):
             )
 
             theme = self._settings_repo.get("theme", "dark")
-            idx = self._theme_combo.findText(theme)
+            idx = self._theme_combo.findData(theme)
             if idx >= 0:
                 self._theme_combo.setCurrentIndex(idx)
 
@@ -453,20 +474,21 @@ class SettingsPage(QWidget):
             self._settings_repo.set("enable_toasts", "true" if self._toasts_chk.isChecked() else "false", "notifications")
             self._settings_repo.set("chat_save_history", "true" if self._chat_history_chk.isChecked() else "false", "notifications")
 
-            self._settings_repo.set("theme", self._theme_combo.currentText(), "appearance")
+            self._settings_repo.set("theme", self._theme_combo.currentData() or "dark", "appearance")
             lang_code = self._lang_combo.currentData() or "en"
             self._settings_repo.set("language", lang_code, "appearance")
 
             self.show_toast.emit(self._lang_mgr.tr_key("settings.saved_toast"), "success")
             logger.info("Settings saved")
         except Exception as e:
-            self.show_toast.emit(f"Failed to save settings: {str(e)}", "error")
+            self.show_toast.emit(self._lang_mgr.tr_key("settings.save_fail", error=str(e)), "error")
 
-    def _on_theme_changed(self, theme: str) -> None:
+    def _on_theme_changed(self, _index: int) -> None:
+        theme = self._theme_combo.currentData() or "dark"
         self.theme_changed.emit(theme)
 
     def _sync_theme_combo(self, theme: str) -> None:
-        idx = self._theme_combo.findText(theme)
+        idx = self._theme_combo.findData(theme)
         if idx >= 0 and self._theme_combo.currentIndex() != idx:
             self._theme_combo.blockSignals(True)
             self._theme_combo.setCurrentIndex(idx)
@@ -485,7 +507,7 @@ class SettingsPage(QWidget):
             self._lang_combo.blockSignals(False)
 
     def retranslate(self, lang: str = "") -> None:
-        """Retranslate settings page labels, tabs, and buttons."""
+        """Retranslate settings page labels, tabs, suffixes, and buttons."""
         if lang:
             self._sync_lang_combo(lang)
         tr_k = self._lang_mgr.tr_key
@@ -493,8 +515,46 @@ class SettingsPage(QWidget):
         self._net_header.set_text(tr_k("settings.net_title"), tr_k("settings.net_sub"))
         self._app_header.set_text(tr_k("settings.theme_title"), tr_k("settings.theme_sub"))
         self._theme_label.setText(tr_k("settings.active_theme"))
+        if self._theme_combo.count() >= 2:
+            self._theme_combo.setItemText(0, tr_k("settings.theme_dark"))
+            self._theme_combo.setItemText(1, tr_k("settings.theme_light"))
         self._lang_label.setText(tr_k("settings.language"))
+        self._notif_label.setText(tr_k("settings.notif_label"))
+        self._toasts_chk.setText(tr_k("settings.notif_chk"))
+        self._chat_label.setText(tr_k("settings.chat_label"))
+        self._chat_history_chk.setText(tr_k("settings.chat_chk"))
+        self._lbl_scan_timeout.setText(tr_k("settings.scan_timeout"))
+        self._lbl_default_port.setText(tr_k("settings.default_tcp_port"))
+        self._lbl_udp_port.setText(tr_k("settings.default_udp_port"))
+        self._lbl_scan_threads.setText(tr_k("settings.scan_threads"))
+        self._lbl_discovery_interval.setText(tr_k("settings.discovery_interval"))
+        self._lbl_stale_threshold.setText(tr_k("settings.stale_threshold"))
+        self._scan_timeout.setSuffix(tr_k("settings.suf_sec"))
+        self._scan_threads.setSuffix(tr_k("settings.suf_threads"))
+        self._discovery_interval.setSuffix(tr_k("settings.suf_sec"))
+        self._stale_threshold.setSuffix(tr_k("settings.suf_missed"))
+        self._ft_header.set_text(tr_k("settings.ft_title"), tr_k("settings.ft_sub"))
+        self._lbl_max_upload_mb.setText(tr_k("settings.max_upload_size"))
+        self._lbl_max_upload_kbps.setText(tr_k("settings.max_upload_speed"))
+        self._lbl_max_download_kbps.setText(tr_k("settings.max_download_speed"))
+        self._lbl_daily_quota_mb.setText(tr_k("settings.daily_quota"))
+        self._max_upload_kbps.setSuffix(tr_k("settings.suf_kbps_unlim"))
+        self._max_download_kbps.setSuffix(tr_k("settings.suf_kbps_unlim"))
+        self._daily_quota_mb.setSuffix(tr_k("settings.suf_mb_unlim"))
+        self._lbl_receive_dir.setText(tr_k("settings.receive_dir"))
+        self._dir_browse_btn.setText(tr_k("common.browse"))
+        self._sec_header.set_text(tr_k("settings.sec_title"), tr_k("settings.sec_sub"))
+        self._lbl_session_timeout.setText(tr_k("settings.session_timeout"))
+        self._lbl_min_pw_len.setText(tr_k("settings.min_pw_len"))
+        self._session_timeout_min.setSuffix(tr_k("settings.suf_min"))
+        self._min_pw_len.setSuffix(tr_k("settings.suf_chars"))
         self._db_header.set_text(tr_k("settings.db_title"), tr_k("settings.db_sub"))
+        self._lbl_db_path.setText(tr_k("settings.db_path"))
+        self._lbl_app_version.setText(tr_k("settings.app_version"))
+        self._lbl_db_actions.setText(tr_k("settings.db_actions"))
+        self._lbl_sys_health.setText(tr_k("settings.sys_health"))
+        if not self._health_checked:
+            self._health_label.setText(tr_k("settings.health_not_checked"))
         self._backup_btn.setText(tr_k("settings.backup_btn"))
         self._restore_btn.setText(tr_k("settings.restore_btn"))
         self._health_btn.setText(tr_k("settings.health_btn"))
@@ -507,10 +567,11 @@ class SettingsPage(QWidget):
 
     def _reset_defaults(self) -> None:
         """Reset settings to default values."""
+        tr_k = self._lang_mgr.tr_key
         dialog = ConfirmDialog(
-            "Reset Preferences",
-            "Are you sure you want to restore default configuration settings for ports and timeouts?",
-            confirm_label="Reset",
+            tr_k("settings.reset_title"),
+            tr_k("settings.reset_msg"),
+            confirm_label=tr_k("settings.reset_confirm"),
             danger=False,
             parent=self
         )
@@ -527,45 +588,47 @@ class SettingsPage(QWidget):
             self._daily_quota_mb.setValue(1024)
             self._session_timeout_min.setValue(1440)
             self._min_pw_len.setValue(6)
-            self._theme_combo.setCurrentText("dark")
+            self._theme_combo.setCurrentIndex(0)
             self._save_settings()
 
     def _backup_database(self) -> None:
         """Backup SQLite database file."""
+        tr_k = self._lang_mgr.tr_key
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         default_name = f"lan_manager_backup_{timestamp}.db"
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Backup Database", default_name,
-            "SQLite Database (*.db);;All Files (*)"
+            self, tr_k("settings.backup_title"), default_name,
+            tr_k("settings.sqlite_save_filter")
         )
         if file_path:
             if self._db.backup(file_path):
-                self.show_toast.emit("Database backup created successfully", "success")
+                self.show_toast.emit(tr_k("settings.backup_ok"), "success")
                 logger.info("Database backed up to: %s", file_path)
             else:
-                self.show_toast.emit("Database backup failed", "error")
+                self.show_toast.emit(tr_k("settings.backup_fail"), "error")
 
     def _restore_database(self) -> None:
         """Restore SQLite database from a validated backup snapshot."""
+        tr_k = self._lang_mgr.tr_key
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "Restore Database From Backup", "",
-            "SQLite Database (*.db *.bak);;All Files (*)"
+            self, tr_k("settings.restore_title"), "",
+            tr_k("settings.sqlite_open_filter")
         )
         if not file_path:
             return
         dlg = ConfirmDialog(
-            "Restore Database",
-            f"Replace active database with '{os.path.basename(file_path)}'? A safety copy (.pre_restore.bak) will be created automatically.",
-            confirm_label="Restore",
+            tr_k("settings.restore_confirm_title"),
+            tr_k("settings.restore_confirm_msg", name=os.path.basename(file_path)),
+            confirm_label=tr_k("settings.restore_confirm_btn"),
             danger=True,
             parent=self,
         )
         if dlg.exec():
             if self._db.restore(file_path):
                 self._load_settings()
-                self.show_toast.emit("Database restored successfully", "success")
+                self.show_toast.emit(tr_k("settings.restore_ok"), "success")
             else:
-                self.show_toast.emit("Restore failed: invalid or corrupted SQLite file", "error")
+                self.show_toast.emit(tr_k("settings.restore_fail"), "error")
 
     def _run_health_check(self) -> str:
         """Inspect DB integrity, active network interface, IPv4/IPv6 readiness, and free disk space."""
@@ -594,10 +657,11 @@ class SettingsPage(QWidget):
             usage = shutil.disk_usage(str(db_dir))
             free_gb = usage.free / (1024 ** 3)
             checks.append(f"Disk Free: {free_gb:.1f} GB")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to inspect disk usage: %s", exc)
 
         summary = " | ".join(checks)
+        self._health_checked = True
         self._health_label.setText(summary)
-        self.show_toast.emit("System health check completed", "info")
+        self.show_toast.emit(self._lang_mgr.tr_key("settings.health_done"), "info")
         return summary

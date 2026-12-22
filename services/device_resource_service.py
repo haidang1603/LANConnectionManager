@@ -37,8 +37,10 @@ class DeviceResourceService:
         if member.role_id == 1:
             return True, "OK"
 
-        for perm in ("admin.resource.manage", "resource.configure", "device.manage"):
-            ok, _ = self.permission_service.check_permission(member.id, perm, action=action, resource=target)
+        for perm in ("admin.resource.manage", "resource.configure"):
+            ok, _ = self.permission_service.check_permission(
+                member.id, perm, action=action, resource=target, audit_denied=False
+            )
             if ok:
                 return True, "OK"
 
@@ -144,8 +146,15 @@ class DeviceResourceService:
         )
         return True, f"Usage counter reset for {target}."
 
-    def validate_device_transfer(self, ip_address: str, file_size_bytes: int) -> Tuple[bool, str, int]:
-        """Validate whether a device IP can transfer file_size_bytes.
+    def validate_device_transfer(
+        self, ip_address: str, file_size_bytes: int, direction: str = "SEND"
+    ) -> Tuple[bool, str, int]:
+        """Validate whether a device IP can send or receive file_size_bytes.
+
+        Args:
+            ip_address: Target or remote device IP.
+            file_size_bytes: File payload size in bytes.
+            direction: 'SEND' checks allow_file_send; 'RECEIVE' checks allow_file_receive.
 
         Returns:
             (allowed: bool, reason: str, max_bandwidth_bps: int)
@@ -154,8 +163,13 @@ class DeviceResourceService:
         if alloc is None:
             return True, "OK", 0
 
-        if not bool(alloc.get("allow_file_send", 1)):
-            return False, f"File transfer is disabled for device {ip_address}.", 0
+        dir_norm = (direction or "SEND").strip().upper()
+        if dir_norm == "RECEIVE":
+            if not bool(alloc.get("allow_file_receive", 1)):
+                return False, f"File receiving is disabled for device {ip_address}.", 0
+        else:
+            if not bool(alloc.get("allow_file_send", 1)):
+                return False, f"File sending is disabled for device {ip_address}.", 0
 
         max_file_mb = float(alloc.get("max_file_size_mb", 0.0) or 0.0)
         if max_file_mb > 0 and file_size_bytes > int(max_file_mb * 1024 * 1024):
@@ -178,6 +192,19 @@ class DeviceResourceService:
 
         bw_kbps = int(alloc.get("max_bandwidth_kbps", 0) or 0)
         return True, "OK", bw_kbps * 1000 if bw_kbps > 0 else 0
+
+    def validate_device_connection(self, ip_address: str, active_count: int) -> Tuple[bool, str]:
+        """Validate whether a device IP can open another concurrent connection."""
+        alloc = self.repo.get_by_ip((ip_address or "").strip())
+        if alloc is None:
+            return True, "OK"
+        max_conns = int(alloc.get("max_connections", 0) or 0)
+        if max_conns > 0 and active_count >= max_conns:
+            return False, (
+                f"Connection limit reached for device {ip_address}: "
+                f"{active_count}/{max_conns} active connection(s)."
+            )
+        return True, "OK"
 
     def record_device_usage(self, ip_address: str, transferred_bytes: int) -> None:
         """Record actual transferred bytes against device quota."""

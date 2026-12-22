@@ -28,6 +28,7 @@ from ui.dialogs.admin_dialogs import (
     AddMemberDialog, BlockMemberDialog, EditMemberDialog, PolicyEditDialog
 )
 from ui.resource_admin_panel import ResourceAdminPanel
+from ui.themes import get_theme_manager
 
 logger = logging.getLogger(__name__)
 
@@ -78,9 +79,9 @@ class AdminPage(QWidget):
         self._page_title_lbl.setObjectName("page_title")
         layout.addWidget(self._page_title_lbl)
 
-        subtitle = QLabel("Central management | Member control | Resource quotas | Chat moderation | Audit trails")
-        subtitle.setObjectName("page_subtitle")
-        layout.addWidget(subtitle)
+        self._page_subtitle_lbl = QLabel("Central management | Member control | Resource quotas | Chat moderation | Audit trails")
+        self._page_subtitle_lbl.setObjectName("page_subtitle")
+        layout.addWidget(self._page_subtitle_lbl)
 
         # Tabs
         self.tabs = QTabWidget()
@@ -100,8 +101,99 @@ class AdminPage(QWidget):
         self.retranslate()
 
     def retranslate(self, _lang: str = "") -> None:
-        if hasattr(self, "_lang_mgr") and hasattr(self, "_page_title_lbl"):
-            self._page_title_lbl.setText(self._lang_mgr.tr_key("admin.title"))
+        if not hasattr(self, "_lang_mgr") or not hasattr(self, "_page_title_lbl"):
+            return
+        tr_k = self._lang_mgr.tr_key
+        self._page_title_lbl.setText(tr_k("admin.title"))
+        self._page_subtitle_lbl.setText(tr_k("admin.subtitle"))
+        self.tabs.setTabText(0, tr_k("admin.tab_dashboard"))
+        self.tabs.setTabText(1, tr_k("admin.tab_members"))
+        self.tabs.setTabText(2, tr_k("admin.tab_policies"))
+        self.tabs.setTabText(3, tr_k("admin.tab_groups"))
+        self.tabs.setTabText(4, tr_k("admin.tab_resources"))
+        self.tabs.setTabText(5, tr_k("admin.tab_audit"))
+        for card, tkey, skey in (
+            (self.card_devices, "admin.kpi_devices", "admin.kpi_devices_sub"),
+            (self.card_online_members, "admin.kpi_members", "admin.kpi_members_sub"),
+            (self.card_blocked, "admin.kpi_blocked", "admin.kpi_blocked_sub"),
+            (self.card_chat_muted, "admin.kpi_muted", "admin.kpi_muted_sub"),
+            (self.card_tcp_conns, "admin.kpi_tcp", "admin.kpi_tcp_sub"),
+            (self.card_lan_traffic, "admin.kpi_traffic", "admin.kpi_traffic_sub"),
+        ):
+            card.set_title(tr_k(tkey))
+            card.set_subtitle(tr_k(skey))
+        self._rec_title_lbl.setText(tr_k("admin.recent_events"))
+        self._refresh_dash_btn.setText(tr_k("admin.refresh_dash"))
+        self.recent_events_table.setHorizontalHeaderLabels([
+            tr_k("admin.col_ts"), tr_k("admin.col_actor"), tr_k("admin.col_target"),
+            tr_k("admin.col_action"), tr_k("admin.col_reason"), tr_k("admin.col_result"),
+        ])
+        self._add_member_btn.setText(tr_k("admin.btn_add_member"))
+        self._edit_member_btn.setText(tr_k("admin.btn_edit_user"))
+        self.disable_btn.setText(tr_k("admin.btn_disable_enable"))
+        self._delete_member_btn.setText(tr_k("admin.btn_delete_user"))
+        self._role_btn.setText(tr_k("admin.btn_change_role"))
+        self.mute_btn.setText(tr_k("admin.btn_mute_unmute"))
+        self.block_btn.setText(tr_k("admin.btn_block_unblock"))
+        self._policy_btn.setText(tr_k("admin.btn_edit_policy"))
+        if self.member_filter_status.count() > 0:
+            self.member_filter_status.setItemText(0, tr_k("admin.filter_all_status"))
+        self.member_search.setPlaceholderText(tr_k("admin.search_member_ph"))
+        self._refresh_members_btn.setText(tr_k("common.refresh"))
+        self._refresh_members_btn.setToolTip(tr_k("admin.refresh_members_tip"))
+        self.members_table.setHorizontalHeaderLabels([
+            "ID", tr_k("admin.col_username"), tr_k("admin.col_display_name"),
+            tr_k("admin.col_role"), tr_k("admin.col_group"), tr_k("admin.col_status"),
+            tr_k("admin.col_chat"), tr_k("admin.col_file_send"),
+            tr_k("admin.col_last_ip"), tr_k("admin.col_last_seen"),
+        ])
+        self._pol_sel_lbl.setText(tr_k("admin.select_member"))
+        self._reload_pol_btn.setText(tr_k("admin.reload"))
+        self._pol_form_group.setTitle(tr_k("admin.grp_quotas"))
+        self._lbl_pol_max_conns.setText(tr_k("admin.max_conns_concurrent"))
+        self._lbl_pol_max_transfers.setText(tr_k("admin.max_transfers"))
+        self._lbl_pol_max_file_size.setText(tr_k("admin.max_file_size"))
+        self._lbl_pol_session_timeout.setText(tr_k("admin.session_timeout"))
+        self.pol_session_timeout.setSuffix(tr_k("admin.suf_seconds"))
+        self._pol_perm_group.setTitle(tr_k("admin.grp_services"))
+        self.pol_chk_chat.setText(tr_k("admin.chk_chat"))
+        self.pol_chk_send.setText(tr_k("admin.chk_send"))
+        self.pol_chk_recv.setText(tr_k("admin.chk_recv"))
+        self.pol_chk_tcp.setText(tr_k("admin.chk_tcp_cli"))
+        self.pol_chk_tcp_srv.setText(tr_k("admin.chk_tcp_srv"))
+        self.pol_chk_udp.setText(tr_k("admin.chk_udp"))
+        self._reset_def_btn.setText(tr_k("admin.reset_to_group"))
+        self._save_pol_btn.setText(tr_k("admin.save_apply_policy"))
+        self._grp_sel_lbl.setText(tr_k("admin.select_group"))
+        self._grp_form_group.setTitle(tr_k("admin.grp_default_limits"))
+        self._lbl_grp_max_conns.setText(tr_k("admin.max_conns"))
+        self._lbl_grp_max_transfers.setText(tr_k("admin.max_transfers"))
+        self._lbl_grp_max_file_size.setText(tr_k("admin.max_file_size"))
+        self._lbl_grp_session_timeout.setText(tr_k("admin.session_timeout"))
+        self.grp_session_timeout.setSuffix(tr_k("admin.suf_sec"))
+        self._grp_perm_group.setTitle(tr_k("admin.grp_service_defaults"))
+        self.grp_chk_chat.setText(tr_k("admin.chk_chat"))
+        self.grp_chk_send.setText(tr_k("admin.chk_send"))
+        self.grp_chk_recv.setText(tr_k("admin.chk_recv"))
+        self.grp_chk_tcp.setText(tr_k("admin.chk_tcp_cli_short"))
+        self.grp_chk_tcp_srv.setText(tr_k("admin.chk_tcp_srv_short"))
+        self.grp_chk_udp.setText(tr_k("admin.chk_udp"))
+        self._save_grp_btn.setText(tr_k("admin.save_group_policy"))
+        if self.audit_action_filter.count() > 0:
+            self.audit_action_filter.setItemText(0, tr_k("admin.audit_all_actions"))
+        self.audit_search.setPlaceholderText(tr_k("admin.audit_search_ph"))
+        self._refresh_audit_btn.setText(tr_k("admin.audit_refresh"))
+        self._export_audit_btn.setText(tr_k("admin.audit_export"))
+        self.audit_table.setHorizontalHeaderLabels([
+            "ID", tr_k("admin.col_ts"), tr_k("admin.col_actor"),
+            tr_k("admin.col_target"), tr_k("admin.col_action"),
+            tr_k("admin.col_old_val"), tr_k("admin.col_new_val"),
+            tr_k("admin.col_reason_result"),
+        ])
+        if self.pol_member_combo.count() > 0:
+            self._load_selected_member_policy()
+        else:
+            self.pol_origin_label.setText(tr_k("admin.origin_empty"))
 
     # ─── TAB 1: Admin Dashboard ──────────────────────────────────────────
 
@@ -117,12 +209,13 @@ class AdminPage(QWidget):
         cards_layout = QGridLayout()
         cards_layout.setSpacing(12)
 
-        self.card_devices = StatCard("DISCOVERED DEVICES", "0", subtitle="Discovered hosts", accent_color="#00d4ff")
-        self.card_online_members = StatCard("CONNECTED MEMBERS", "0 / 0", subtitle="Online accounts", accent_color="#00ff88")
-        self.card_blocked = StatCard("BLOCKED MEMBERS", "0", subtitle="Restricted access", accent_color="#ff3333")
-        self.card_chat_muted = StatCard("CHAT RESTRICTED", "0", subtitle="Muted from chat", accent_color="#ff8c00")
-        self.card_tcp_conns = StatCard("ACTIVE TCP CONNS", "0", subtitle="Open sockets", accent_color="#38bdf8")
-        self.card_lan_traffic = StatCard("TOTAL LAN TRAFFIC", "0 B", subtitle="Cumulative I/O", accent_color="#00d4ff")
+        t = get_theme_manager().tokens
+        self.card_devices = StatCard("DISCOVERED DEVICES", "0", subtitle="Discovered hosts", accent_color=t.info)
+        self.card_online_members = StatCard("CONNECTED MEMBERS", "0 / 0", subtitle="Online accounts", accent_color=t.success)
+        self.card_blocked = StatCard("BLOCKED MEMBERS", "0", subtitle="Restricted access", accent_color=t.danger)
+        self.card_chat_muted = StatCard("CHAT RESTRICTED", "0", subtitle="Muted from chat", accent_color=t.warning)
+        self.card_tcp_conns = StatCard("ACTIVE TCP CONNS", "0", subtitle="Open sockets", accent_color=t.primary)
+        self.card_lan_traffic = StatCard("TOTAL LAN TRAFFIC", "0 B", subtitle="Cumulative I/O", accent_color=t.info)
 
         cards_layout.addWidget(self.card_devices, 0, 0)
         cards_layout.addWidget(self.card_online_members, 0, 1)
@@ -135,15 +228,15 @@ class AdminPage(QWidget):
 
         # Recent Admin Events Header & Controls
         rec_header = QHBoxLayout()
-        rec_title = QLabel("Recent Administrative Events")
-        rec_title.setObjectName("card_title")
-        rec_header.addWidget(rec_title)
+        self._rec_title_lbl = QLabel("Recent Administrative Events")
+        self._rec_title_lbl.setObjectName("card_title")
+        rec_header.addWidget(self._rec_title_lbl)
 
         rec_header.addStretch()
 
-        refresh_dash_btn = QPushButton("Refresh Dashboard")
-        refresh_dash_btn.clicked.connect(self._refresh_dashboard_data)
-        rec_header.addWidget(refresh_dash_btn)
+        self._refresh_dash_btn = QPushButton("Refresh Dashboard")
+        self._refresh_dash_btn.clicked.connect(self._refresh_dashboard_data)
+        rec_header.addWidget(self._refresh_dash_btn)
 
         layout.addLayout(rec_header)
 
@@ -173,27 +266,27 @@ class AdminPage(QWidget):
         # Controls & Filters
         controls = QHBoxLayout()
 
-        add_member_btn = QPushButton("Add Member")
-        add_member_btn.setObjectName("primary_button")
-        add_member_btn.clicked.connect(self._on_add_member)
-        controls.addWidget(add_member_btn)
+        self._add_member_btn = QPushButton("Add Member")
+        self._add_member_btn.setObjectName("primary_button")
+        self._add_member_btn.clicked.connect(self._on_add_member)
+        controls.addWidget(self._add_member_btn)
 
-        edit_btn = QPushButton("Edit User")
-        edit_btn.clicked.connect(self._on_edit_member)
-        controls.addWidget(edit_btn)
+        self._edit_member_btn = QPushButton("Edit User")
+        self._edit_member_btn.clicked.connect(self._on_edit_member)
+        controls.addWidget(self._edit_member_btn)
 
         self.disable_btn = QPushButton("Disable / Enable")
         self.disable_btn.clicked.connect(self._on_toggle_disable_member)
         controls.addWidget(self.disable_btn)
 
-        delete_btn = QPushButton("Delete User")
-        delete_btn.setProperty("variant", "danger")
-        delete_btn.clicked.connect(self._on_delete_member)
-        controls.addWidget(delete_btn)
+        self._delete_member_btn = QPushButton("Delete User")
+        self._delete_member_btn.setProperty("variant", "danger")
+        self._delete_member_btn.clicked.connect(self._on_delete_member)
+        controls.addWidget(self._delete_member_btn)
 
-        role_btn = QPushButton("Change Role")
-        role_btn.clicked.connect(self._on_change_role)
-        controls.addWidget(role_btn)
+        self._role_btn = QPushButton("Change Role")
+        self._role_btn.clicked.connect(self._on_change_role)
+        controls.addWidget(self._role_btn)
 
         self.mute_btn = QPushButton("Mute / Unmute Chat")
         self.mute_btn.clicked.connect(self._on_toggle_chat_mute)
@@ -205,14 +298,16 @@ class AdminPage(QWidget):
         self.block_btn.clicked.connect(self._on_block_unblock)
         controls.addWidget(self.block_btn)
 
-        policy_btn = QPushButton("Edit Policy")
-        policy_btn.clicked.connect(self._on_edit_member_policy)
-        controls.addWidget(policy_btn)
+        self._policy_btn = QPushButton("Edit Policy")
+        self._policy_btn.clicked.connect(self._on_edit_member_policy)
+        controls.addWidget(self._policy_btn)
 
         controls.addStretch()
 
         self.member_filter_status = QComboBox()
-        self.member_filter_status.addItems(["All Status", "ONLINE", "OFFLINE", "BLOCKED", "DISABLED"])
+        self.member_filter_status.addItem("All Status", "ALL")
+        for st in ("ONLINE", "OFFLINE", "BLOCKED", "DISABLED"):
+            self.member_filter_status.addItem(st, st)
         self.member_filter_status.currentIndexChanged.connect(self._refresh_members_table)
         controls.addWidget(self.member_filter_status)
 
@@ -221,10 +316,10 @@ class AdminPage(QWidget):
         self.member_search.textChanged.connect(self._refresh_members_table)
         controls.addWidget(self.member_search)
 
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setToolTip("Refresh member list")
-        refresh_btn.clicked.connect(self._refresh_members_table)
-        controls.addWidget(refresh_btn)
+        self._refresh_members_btn = QPushButton("Refresh")
+        self._refresh_members_btn.setToolTip("Refresh member list")
+        self._refresh_members_btn.clicked.connect(self._refresh_members_table)
+        controls.addWidget(self._refresh_members_btn)
 
         layout.addLayout(controls)
 
@@ -255,52 +350,56 @@ class AdminPage(QWidget):
 
         # Member Selection
         sel_row = QHBoxLayout()
-        sel_label = QLabel("Select Member:")
-        sel_label.setFixedWidth(120)
-        sel_row.addWidget(sel_label)
+        self._pol_sel_lbl = QLabel("Select Member:")
+        self._pol_sel_lbl.setFixedWidth(120)
+        sel_row.addWidget(self._pol_sel_lbl)
 
         self.pol_member_combo = QComboBox()
         self.pol_member_combo.currentIndexChanged.connect(self._on_policy_member_selected)
         sel_row.addWidget(self.pol_member_combo, 1)
 
-        reload_pol_btn = QPushButton("Reload")
-        reload_pol_btn.clicked.connect(self._load_selected_member_policy)
-        sel_row.addWidget(reload_pol_btn)
+        self._reload_pol_btn = QPushButton("Reload")
+        self._reload_pol_btn.clicked.connect(self._load_selected_member_policy)
+        sel_row.addWidget(self._reload_pol_btn)
 
         layout.addLayout(sel_row)
 
         self.pol_origin_label = QLabel("Effective Policy Source: —")
-        self.pol_origin_label.setStyleSheet("color: #00d4ff; font-weight: bold;")
+        self.pol_origin_label.setStyleSheet(f"color: {get_theme_manager().tokens.info}; font-weight: bold;")
         layout.addWidget(self.pol_origin_label)
 
         # Limits Form
-        form_group = QGroupBox("Quotas & Session Limits")
-        form = QFormLayout(form_group)
+        self._pol_form_group = QGroupBox("Quotas & Session Limits")
+        form = QFormLayout(self._pol_form_group)
         form.setSpacing(12)
 
         self.pol_max_conns = QSpinBox()
         self.pol_max_conns.setRange(1, 100)
-        form.addRow("Max Concurrent Connections:", self.pol_max_conns)
+        self._lbl_pol_max_conns = QLabel("Max Concurrent Connections:")
+        form.addRow(self._lbl_pol_max_conns, self.pol_max_conns)
 
         self.pol_max_transfers = QSpinBox()
         self.pol_max_transfers.setRange(1, 20)
-        form.addRow("Max Concurrent Transfers:", self.pol_max_transfers)
+        self._lbl_pol_max_transfers = QLabel("Max Concurrent Transfers:")
+        form.addRow(self._lbl_pol_max_transfers, self.pol_max_transfers)
 
         self.pol_max_file_size = QSpinBox()
         self.pol_max_file_size.setRange(1, 10240)
         self.pol_max_file_size.setSuffix(" MB")
-        form.addRow("Max File Size:", self.pol_max_file_size)
+        self._lbl_pol_max_file_size = QLabel("Max File Size:")
+        form.addRow(self._lbl_pol_max_file_size, self.pol_max_file_size)
 
         self.pol_session_timeout = QSpinBox()
         self.pol_session_timeout.setRange(60, 604800)
         self.pol_session_timeout.setSuffix(" seconds")
-        form.addRow("Session Timeout:", self.pol_session_timeout)
+        self._lbl_pol_session_timeout = QLabel("Session Timeout:")
+        form.addRow(self._lbl_pol_session_timeout, self.pol_session_timeout)
 
-        layout.addWidget(form_group)
+        layout.addWidget(self._pol_form_group)
 
         # Permissions Group
-        perm_group = QGroupBox("Service Restrictions")
-        perm_layout = QVBoxLayout(perm_group)
+        self._pol_perm_group = QGroupBox("Service Restrictions")
+        perm_layout = QVBoxLayout(self._pol_perm_group)
         perm_layout.setSpacing(8)
 
         self.pol_chk_chat = QCheckBox("Allow LAN Chat")
@@ -321,21 +420,21 @@ class AdminPage(QWidget):
         self.pol_chk_udp = QCheckBox("Allow UDP Messaging")
         perm_layout.addWidget(self.pol_chk_udp)
 
-        layout.addWidget(perm_group)
+        layout.addWidget(self._pol_perm_group)
 
         # Action Buttons
         btn_layout = QHBoxLayout()
 
-        reset_def_btn = QPushButton("Reset to Group Default")
-        reset_def_btn.clicked.connect(self._on_reset_member_policy)
-        btn_layout.addWidget(reset_def_btn)
+        self._reset_def_btn = QPushButton("Reset to Group Default")
+        self._reset_def_btn.clicked.connect(self._on_reset_member_policy)
+        btn_layout.addWidget(self._reset_def_btn)
 
         btn_layout.addStretch()
 
-        save_pol_btn = QPushButton("Save & Apply Policy")
-        save_pol_btn.setObjectName("primary_button")
-        save_pol_btn.clicked.connect(self._on_save_member_policy)
-        btn_layout.addWidget(save_pol_btn)
+        self._save_pol_btn = QPushButton("Save & Apply Policy")
+        self._save_pol_btn.setObjectName("primary_button")
+        self._save_pol_btn.clicked.connect(self._on_save_member_policy)
+        btn_layout.addWidget(self._save_pol_btn)
 
         layout.addLayout(btn_layout)
         layout.addStretch()
@@ -354,9 +453,9 @@ class AdminPage(QWidget):
         layout.setSpacing(16)
 
         sel_row = QHBoxLayout()
-        sel_label = QLabel("Select Group:")
-        sel_label.setFixedWidth(120)
-        sel_row.addWidget(sel_label)
+        self._grp_sel_lbl = QLabel("Select Group:")
+        self._grp_sel_lbl.setFixedWidth(120)
+        sel_row.addWidget(self._grp_sel_lbl)
 
         self.grp_combo = QComboBox()
         self.grp_combo.currentIndexChanged.connect(self._on_group_selected)
@@ -365,32 +464,36 @@ class AdminPage(QWidget):
         layout.addLayout(sel_row)
 
         # Group form
-        form_group = QGroupBox("Group Default Limits")
-        form = QFormLayout(form_group)
+        self._grp_form_group = QGroupBox("Group Default Limits")
+        form = QFormLayout(self._grp_form_group)
         form.setSpacing(12)
 
         self.grp_max_conns = QSpinBox()
         self.grp_max_conns.setRange(1, 100)
-        form.addRow("Max Connections:", self.grp_max_conns)
+        self._lbl_grp_max_conns = QLabel("Max Connections:")
+        form.addRow(self._lbl_grp_max_conns, self.grp_max_conns)
 
         self.grp_max_transfers = QSpinBox()
         self.grp_max_transfers.setRange(1, 20)
-        form.addRow("Max Concurrent Transfers:", self.grp_max_transfers)
+        self._lbl_grp_max_transfers = QLabel("Max Concurrent Transfers:")
+        form.addRow(self._lbl_grp_max_transfers, self.grp_max_transfers)
 
         self.grp_max_file_size = QSpinBox()
         self.grp_max_file_size.setRange(1, 10240)
         self.grp_max_file_size.setSuffix(" MB")
-        form.addRow("Max File Size:", self.grp_max_file_size)
+        self._lbl_grp_max_file_size = QLabel("Max File Size:")
+        form.addRow(self._lbl_grp_max_file_size, self.grp_max_file_size)
 
         self.grp_session_timeout = QSpinBox()
         self.grp_session_timeout.setRange(60, 604800)
         self.grp_session_timeout.setSuffix(" sec")
-        form.addRow("Session Timeout:", self.grp_session_timeout)
+        self._lbl_grp_session_timeout = QLabel("Session Timeout:")
+        form.addRow(self._lbl_grp_session_timeout, self.grp_session_timeout)
 
-        layout.addWidget(form_group)
+        layout.addWidget(self._grp_form_group)
 
-        perm_group = QGroupBox("Group Service Defaults")
-        perm_layout = QVBoxLayout(perm_group)
+        self._grp_perm_group = QGroupBox("Group Service Defaults")
+        perm_layout = QVBoxLayout(self._grp_perm_group)
 
         self.grp_chk_chat = QCheckBox("Allow LAN Chat")
         perm_layout.addWidget(self.grp_chk_chat)
@@ -410,15 +513,15 @@ class AdminPage(QWidget):
         self.grp_chk_udp = QCheckBox("Allow UDP Messaging")
         perm_layout.addWidget(self.grp_chk_udp)
 
-        layout.addWidget(perm_group)
+        layout.addWidget(self._grp_perm_group)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
 
-        save_grp_btn = QPushButton("Save Group Policy")
-        save_grp_btn.setObjectName("primary_button")
-        save_grp_btn.clicked.connect(self._on_save_group_policy)
-        btn_row.addWidget(save_grp_btn)
+        self._save_grp_btn = QPushButton("Save Group Policy")
+        self._save_grp_btn.setObjectName("primary_button")
+        self._save_grp_btn.clicked.connect(self._on_save_group_policy)
+        btn_row.addWidget(self._save_grp_btn)
 
         layout.addLayout(btn_row)
         layout.addStretch()
@@ -438,12 +541,14 @@ class AdminPage(QWidget):
         controls = QHBoxLayout()
 
         self.audit_action_filter = QComboBox()
-        self.audit_action_filter.addItems([
-            "All Actions", "LOGIN", "LOGOUT", "MEMBER_REGISTER",
+        self.audit_action_filter.addItem("All Actions", "ALL")
+        for act in (
+            "LOGIN", "LOGOUT", "MEMBER_REGISTER",
             "CHANGE_ROLE", "CHANGE_GROUP", "UPDATE_MEMBER_POLICY",
             "CHAT_BAN", "CHAT_UNBAN", "BLOCK_PERMANENT", "BLOCK_TEMPORARY",
             "UNBLOCK", "FILE_TRANSFER_BLOCKED", "FILE_TRANSFER_REJECTED"
-        ])
+        ):
+            self.audit_action_filter.addItem(act, act)
         self.audit_action_filter.currentIndexChanged.connect(self._refresh_audit_logs_table)
         controls.addWidget(self.audit_action_filter)
 
@@ -452,13 +557,13 @@ class AdminPage(QWidget):
         self.audit_search.textChanged.connect(self._refresh_audit_logs_table)
         controls.addWidget(self.audit_search)
 
-        refresh_audit_btn = QPushButton("Refresh Logs")
-        refresh_audit_btn.clicked.connect(self._refresh_audit_logs_table)
-        controls.addWidget(refresh_audit_btn)
+        self._refresh_audit_btn = QPushButton("Refresh Logs")
+        self._refresh_audit_btn.clicked.connect(self._refresh_audit_logs_table)
+        controls.addWidget(self._refresh_audit_btn)
 
-        export_audit_btn = QPushButton("Export to File")
-        export_audit_btn.clicked.connect(self._on_export_audit_logs)
-        controls.addWidget(export_audit_btn)
+        self._export_audit_btn = QPushButton("Export to File")
+        self._export_audit_btn.clicked.connect(self._on_export_audit_logs)
+        controls.addWidget(self._export_audit_btn)
 
         layout.addLayout(controls)
 
@@ -520,7 +625,8 @@ class AdminPage(QWidget):
                 self.recent_events_table.setItem(row, 4, QTableWidgetItem(r.reason))
 
                 res_item = QTableWidgetItem(r.result)
-                res_color = "#00ff88" if r.result == "SUCCESS" else "#ff3333"
+                t = get_theme_manager().tokens
+                res_color = t.success if r.result == "SUCCESS" else t.danger
                 res_item.setForeground(QBrush(QColor(res_color)))
                 self.recent_events_table.setItem(row, 5, res_item)
 
@@ -530,8 +636,8 @@ class AdminPage(QWidget):
     def _refresh_members_table(self) -> None:
         """Fetch and populate members table."""
         try:
-            status_filter = self.member_filter_status.currentText()
-            status = None if status_filter == "All Status" else status_filter
+            status_code = self.member_filter_status.currentData() or "ALL"
+            status = None if status_code == "ALL" else status_code
             search = self.member_search.text().strip() or None
 
             members = self.member_service.get_all_members(search=search, status=status)
@@ -575,7 +681,7 @@ class AdminPage(QWidget):
                 # Monospace IP
                 ip_item = QTableWidgetItem(m.last_ip or "—")
                 ip_item.setFont(QFont("Consolas", 10))
-                ip_item.setForeground(QBrush(QColor("#38bdf8")))
+                ip_item.setForeground(QBrush(QColor(get_theme_manager().tokens.info)))
                 self.members_table.setItem(row, 8, ip_item)
 
                 self.members_table.setItem(row, 9, QTableWidgetItem(m.last_seen or "—"))
@@ -604,8 +710,8 @@ class AdminPage(QWidget):
     def _refresh_audit_logs_table(self) -> None:
         """Populate audit logs table."""
         try:
-            action_filter = self.audit_action_filter.currentText()
-            action = None if action_filter == "All Actions" else action_filter
+            action_code = self.audit_action_filter.currentData() or "ALL"
+            action = None if action_code == "ALL" else action_code
             search = self.audit_search.text().strip() or None
 
             logs = self.audit_service.get_recent_logs(limit=200, action=action, search=search)
@@ -625,7 +731,8 @@ class AdminPage(QWidget):
 
                 reason_text = f"{l.reason} [{l.result}]"
                 res_item = QTableWidgetItem(reason_text)
-                res_color = "#00ff88" if l.result == "SUCCESS" else "#ff3333"
+                t = get_theme_manager().tokens
+                res_color = t.success if l.result == "SUCCESS" else t.danger
                 res_item.setForeground(QBrush(QColor(res_color)))
                 self.audit_table.setItem(row, 7, res_item)
 
@@ -637,7 +744,11 @@ class AdminPage(QWidget):
     def _get_selected_member(self) -> Optional[Member]:
         selected_rows = self.members_table.selectedItems()
         if not selected_rows:
-            QMessageBox.information(self, "Selection Required", "Please select a member from the table first.")
+            QMessageBox.information(
+                self,
+                self._lang_mgr.tr_key("admin.sel_req_title"),
+                self._lang_mgr.tr_key("admin.sel_req_msg"),
+            )
             return None
         row = selected_rows[0].row()
         member_id = int(self.members_table.item(row, 0).text())
@@ -656,7 +767,7 @@ class AdminPage(QWidget):
                 actor_name=self._current_admin_user
             )
             if success:
-                self.show_toast.emit(f"Member '{username}' created successfully.", "success")
+                self.show_toast.emit(self._lang_mgr.tr_key("admin.member_created", user=username), "success")
                 self._refresh_members_table()
                 self._refresh_dashboard_data()
             else:
@@ -686,10 +797,11 @@ class AdminPage(QWidget):
         if not member:
             return
         is_disabled = (member.status or "").upper() == "DISABLED"
-        target_action = "Enable" if is_disabled else "Disable"
+        tr_k = self._lang_mgr.tr_key
+        target_action = tr_k("common.enable" if is_disabled else "common.disable")
         dlg = ConfirmationDialog(
-            f"{target_action} Member Account",
-            f"Are you sure you want to {target_action.lower()} '{member.username}'?",
+            tr_k("admin.toggle_disable_title", action=target_action),
+            tr_k("admin.toggle_disable_msg", action=target_action.lower(), user=member.username),
             confirm_label=target_action,
             danger=not is_disabled,
             parent=self,
@@ -709,10 +821,11 @@ class AdminPage(QWidget):
         member = self._get_selected_member()
         if not member:
             return
+        tr_k = self._lang_mgr.tr_key
         dlg = ConfirmationDialog(
-            "Delete Member Account",
-            f"Permanently delete member '{member.username}'? This cannot be undone.",
-            confirm_label="Delete",
+            tr_k("admin.delete_member_title"),
+            tr_k("admin.delete_member_msg", user=member.username),
+            confirm_label=tr_k("common.delete"),
             danger=True,
             parent=self,
         )
@@ -732,11 +845,12 @@ class AdminPage(QWidget):
             return
 
         new_role = 2 if member.role_id == 1 else 1
-        new_role_name = "Member" if new_role == 2 else "Administrator"
+        tr_k = self._lang_mgr.tr_key
+        new_role_name = tr_k("admin_dlg.role_member" if new_role == 2 else "admin_dlg.role_admin")
 
         reply = QMessageBox.question(
-            self, "Change Member Role",
-            f"Are you sure you want to change the role of '{member.username}' to {new_role_name}?",
+            self, tr_k("admin.change_role_title"),
+            tr_k("admin.change_role_msg", user=member.username, role=new_role_name),
             QMessageBox.Yes | QMessageBox.No
         )
         if reply == QMessageBox.Yes:
@@ -779,9 +893,10 @@ class AdminPage(QWidget):
 
         if member.is_blocked:
             # Unblock
+            tr_k = self._lang_mgr.tr_key
             reply = QMessageBox.question(
-                self, "Unblock Member",
-                f"Are you sure you want to unblock '{member.username}'?",
+                self, tr_k("admin.unblock_title"),
+                tr_k("admin.unblock_msg", user=member.username),
                 QMessageBox.Yes | QMessageBox.No
             )
             if reply == QMessageBox.Yes:
@@ -818,7 +933,9 @@ class AdminPage(QWidget):
             return
 
         eff_pol = self.policy_service.get_effective_policy(member.id)
-        dlg = PolicyEditDialog(f"Member: {member.username}", eff_pol, self)
+        dlg = PolicyEditDialog(
+            self._lang_mgr.tr_key("admin.policy_dlg_member_prefix", user=member.username), eff_pol, self
+        )
         if dlg.exec():
             if dlg.reset_requested:
                 success, msg = self.policy_service.reset_to_group_default(self._current_admin_user, member.id)
@@ -846,12 +963,13 @@ class AdminPage(QWidget):
         custom_pol = self.policy_service.get_member_custom_policy(member_id)
         eff_pol = self.policy_service.get_effective_policy(member_id)
 
+        t = get_theme_manager().tokens
         if custom_pol:
-            self.pol_origin_label.setText("Effective Policy Source: Custom Member Override")
-            self.pol_origin_label.setStyleSheet("color: #00d4ff; font-weight: bold;")
+            self.pol_origin_label.setText(self._lang_mgr.tr_key("admin.origin_custom"))
+            self.pol_origin_label.setStyleSheet(f"color: {t.info}; font-weight: bold;")
         else:
-            self.pol_origin_label.setText(f"Effective Policy Source: ️ Group Default ({eff_pol.updated_by})")
-            self.pol_origin_label.setStyleSheet("color: #00ff88; font-weight: bold;")
+            self.pol_origin_label.setText(self._lang_mgr.tr_key("admin.origin_group", by=eff_pol.updated_by))
+            self.pol_origin_label.setStyleSheet(f"color: {t.success}; font-weight: bold;")
 
         self.pol_max_conns.setValue(eff_pol.max_connections)
         self.pol_max_transfers.setValue(eff_pol.max_concurrent_transfers)
@@ -959,7 +1077,10 @@ class AdminPage(QWidget):
     # ─── Audit Log Export ────────────────────────────────────────────────
 
     def _on_export_audit_logs(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Export Audit Logs", "audit_logs.txt", "Text Files (*.txt)")
+        tr_k = self._lang_mgr.tr_key
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr_k("admin.export_audit_title"), "audit_logs.txt", tr_k("admin.export_audit_filter")
+        )
         if not path:
             return
 
@@ -974,6 +1095,11 @@ class AdminPage(QWidget):
                 for r in logs:
                     f.write(f"{r.created_at:<20} | {r.actor_name:<15} | {r.target_name:<15} | {r.action:<22} | {r.result:<8} | {r.reason}\n")
 
-            self.show_toast.emit("Audit logs exported successfully.", "success")
+            self.show_toast.emit(tr_k("admin.export_audit_ok"), "success")
         except Exception as e:
-            self.show_toast.emit(f"Export failed: {str(e)}", "error")
+            self.show_toast.emit(tr_k("admin.export_audit_fail", error=str(e)), "error")
+
+    def cleanup(self) -> None:
+        """Stop admin refresh timer cleanly."""
+        if hasattr(self, "_refresh_timer") and self._refresh_timer.isActive():
+            self._refresh_timer.stop()

@@ -206,23 +206,27 @@ class TestDashboardChartAndMainWindow(unittest.TestCase):
 
     def test_dashboard_sparkline_updates_and_preserves_series(self):
         dash = DashboardPage(self.device_service, self.monitoring_service, self.traffic_monitor)
-        rx_series_before = dash._rx_history
-        tx_series_before = dash._tx_history
+        try:
+            rx_series_before = dash._rx_history
+            tx_series_before = dash._tx_history
 
-        stats = TrafficStats(
-            bytes_sent=2048,
-            bytes_recv=4096,
-            upload_speed=1024.0,
-            download_speed=2048.0,
-            packets_sent=10,
-            packets_recv=20,
-        )
-        dash._update_traffic(stats)
+            stats = TrafficStats(
+                bytes_sent=2048,
+                bytes_recv=4096,
+                upload_speed=1024.0,
+                download_speed=2048.0,
+                packets_sent=10,
+                packets_recv=20,
+            )
+            dash._update_traffic(stats)
 
-        self.assertIs(dash._rx_history, rx_series_before)
-        self.assertIs(dash._tx_history, tx_series_before)
-        self.assertAlmostEqual(list(dash._rx_history)[-1], 2.0, places=2)
-        self.assertAlmostEqual(list(dash._tx_history)[-1], 1.0, places=2)
+            self.assertIs(dash._rx_history, rx_series_before)
+            self.assertIs(dash._tx_history, tx_series_before)
+            self.assertAlmostEqual(list(dash._rx_history)[-1], 2.0, places=2)
+            self.assertAlmostEqual(list(dash._tx_history)[-1], 1.0, places=2)
+        finally:
+            dash.cleanup()
+            dash.close()
 
 
 class TestBilingualI18n(unittest.TestCase):

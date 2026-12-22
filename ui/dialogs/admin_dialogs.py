@@ -7,7 +7,9 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt
 
+from app.i18n import get_language_manager
 from database.models import Member, MemberResourcePolicy, GroupPolicy
+from ui.themes import get_theme_manager
 
 
 class AddMemberDialog(QDialog):
@@ -15,7 +17,8 @@ class AddMemberDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Add New LAN Member")
+        self._tr = get_language_manager().tr_key
+        self.setWindowTitle(self._tr("admin_dlg.add_title"))
         self.setMinimumWidth(380)
 
         layout = QVBoxLayout(self)
@@ -25,40 +28,40 @@ class AddMemberDialog(QDialog):
         form.setSpacing(10)
 
         self.username_input = QLineEdit()
-        self.username_input.setPlaceholderText("e.g. john_doe")
-        form.addRow("Username *:", self.username_input)
+        self.username_input.setPlaceholderText(self._tr("admin_dlg.username_ph"))
+        form.addRow(self._tr("admin_dlg.username_req"), self.username_input)
 
         self.display_name_input = QLineEdit()
-        self.display_name_input.setPlaceholderText("e.g. John Doe (Accounting)")
-        form.addRow("Display Name:", self.display_name_input)
+        self.display_name_input.setPlaceholderText(self._tr("admin_dlg.display_name_ph"))
+        form.addRow(self._tr("admin_dlg.display_name"), self.display_name_input)
 
         self.password_input = QLineEdit()
         self.password_input.setEchoMode(QLineEdit.Password)
-        self.password_input.setPlaceholderText("At least 4 characters")
-        form.addRow("Password *:", self.password_input)
+        self.password_input.setPlaceholderText(self._tr("admin_dlg.password_ph"))
+        form.addRow(self._tr("admin_dlg.password_req"), self.password_input)
 
         self.role_combo = QComboBox()
-        self.role_combo.addItem("Member", 2)
-        self.role_combo.addItem("Administrator", 1)
-        form.addRow("Role:", self.role_combo)
+        self.role_combo.addItem(self._tr("admin_dlg.role_member"), 2)
+        self.role_combo.addItem(self._tr("admin_dlg.role_admin"), 1)
+        form.addRow(self._tr("admin_dlg.role"), self.role_combo)
 
         self.group_combo = QComboBox()
-        self.group_combo.addItem("Members", 2)
-        self.group_combo.addItem("Administrators", 1)
-        self.group_combo.addItem("Guests", 3)
-        self.group_combo.addItem("Restricted", 4)
-        form.addRow("Policy Group:", self.group_combo)
+        self.group_combo.addItem(self._tr("admin_dlg.group_members"), 2)
+        self.group_combo.addItem(self._tr("admin_dlg.group_admins"), 1)
+        self.group_combo.addItem(self._tr("admin_dlg.group_guests"), 3)
+        self.group_combo.addItem(self._tr("admin_dlg.group_restricted"), 4)
+        form.addRow(self._tr("admin_dlg.group"), self.group_combo)
 
         layout.addLayout(form)
 
         btn_box = QHBoxLayout()
         btn_box.addStretch()
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton(self._tr("common.cancel"))
         cancel_btn.clicked.connect(self.reject)
         btn_box.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Create Member")
+        save_btn = QPushButton(self._tr("admin_dlg.create_btn"))
         save_btn.setObjectName("primary_button")
         save_btn.clicked.connect(self._validate_and_accept)
         btn_box.addWidget(save_btn)
@@ -69,10 +72,10 @@ class AddMemberDialog(QDialog):
         user = self.username_input.text().strip()
         pwd = self.password_input.text().strip()
         if not user or len(user) < 3:
-            QMessageBox.warning(self, "Invalid Input", "Username must be at least 3 characters.")
+            QMessageBox.warning(self, self._tr("admin_dlg.invalid_title"), self._tr("admin_dlg.invalid_user"))
             return
         if not pwd or len(pwd) < 4:
-            QMessageBox.warning(self, "Invalid Input", "Password must be at least 4 characters.")
+            QMessageBox.warning(self, self._tr("admin_dlg.invalid_title"), self._tr("admin_dlg.invalid_pw"))
             return
         self.accept()
 
@@ -91,14 +94,15 @@ class BlockMemberDialog(QDialog):
 
     def __init__(self, username: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"Block Member — {username}")
+        self._tr = get_language_manager().tr_key
+        self.setWindowTitle(self._tr("admin_dlg.block_title", user=username))
         self.setMinimumWidth(380)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
 
-        info = QLabel(f"Configure application block for <b>{username}</b>.<br>"
-                      f"<span style='color:#8b949e'>The user will be immediately rejected from chat, file transfer, and sessions.</span>")
+        muted_color = get_theme_manager().tokens.text_secondary
+        info = QLabel(self._tr("admin_dlg.block_info", user=username, color=muted_color))
         info.setWordWrap(True)
         layout.addWidget(info)
 
@@ -106,32 +110,32 @@ class BlockMemberDialog(QDialog):
         form.setSpacing(10)
 
         self.type_combo = QComboBox()
-        self.type_combo.addItem("Temporary Block", "TEMPORARY")
-        self.type_combo.addItem("Permanent Block", "PERMANENT")
+        self.type_combo.addItem(self._tr("admin_dlg.block_temp"), "TEMPORARY")
+        self.type_combo.addItem(self._tr("admin_dlg.block_perm"), "PERMANENT")
         self.type_combo.currentIndexChanged.connect(self._on_type_changed)
-        form.addRow("Block Type:", self.type_combo)
+        form.addRow(self._tr("admin_dlg.block_type"), self.type_combo)
 
         self.duration_spin = QSpinBox()
-        self.duration_spin.setRange(1, 43200) # up to 30 days
+        self.duration_spin.setRange(1, 43200)  # up to 30 days
         self.duration_spin.setValue(30)
-        self.duration_spin.setSuffix(" minutes")
-        form.addRow("Duration:", self.duration_spin)
+        self.duration_spin.setSuffix(self._tr("admin_dlg.suf_minutes"))
+        form.addRow(self._tr("admin_dlg.duration"), self.duration_spin)
 
         self.reason_input = QLineEdit()
-        self.reason_input.setPlaceholderText("Reason for block...")
-        self.reason_input.setText("Administrative policy violation")
-        form.addRow("Reason:", self.reason_input)
+        self.reason_input.setPlaceholderText(self._tr("admin_dlg.reason_ph"))
+        self.reason_input.setText(self._tr("admin_dlg.reason_default"))
+        form.addRow(self._tr("admin_dlg.reason"), self.reason_input)
 
         layout.addLayout(form)
 
         btn_box = QHBoxLayout()
         btn_box.addStretch()
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton(self._tr("common.cancel"))
         cancel_btn.clicked.connect(self.reject)
         btn_box.addWidget(cancel_btn)
 
-        confirm_btn = QPushButton("Confirm Block")
+        confirm_btn = QPushButton(self._tr("admin_dlg.confirm_block"))
         confirm_btn.setObjectName("danger_button")
         confirm_btn.clicked.connect(self.accept)
         btn_box.addWidget(confirm_btn)
@@ -155,7 +159,8 @@ class PolicyEditDialog(QDialog):
 
     def __init__(self, title: str, policy: MemberResourcePolicy, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(f"Resource Policy — {title}")
+        self._tr = get_language_manager().tr_key
+        self.setWindowTitle(self._tr("admin_dlg.policy_title", title=title))
         self.setMinimumWidth(440)
         self._policy = policy
         self.reset_requested = False
@@ -164,58 +169,58 @@ class PolicyEditDialog(QDialog):
         layout.setSpacing(14)
 
         # Quotas Group
-        quota_group = QGroupBox("Connections & Quotas")
+        quota_group = QGroupBox(self._tr("admin_dlg.policy_quotas"))
         quota_form = QFormLayout(quota_group)
 
         self.max_conns_spin = QSpinBox()
         self.max_conns_spin.setRange(1, 100)
         self.max_conns_spin.setValue(policy.max_connections)
-        quota_form.addRow("Max Concurrent Connections:", self.max_conns_spin)
+        quota_form.addRow(self._tr("admin.max_conns_concurrent"), self.max_conns_spin)
 
         self.max_transfers_spin = QSpinBox()
         self.max_transfers_spin.setRange(1, 20)
         self.max_transfers_spin.setValue(policy.max_concurrent_transfers)
-        quota_form.addRow("Max Concurrent Transfers:", self.max_transfers_spin)
+        quota_form.addRow(self._tr("admin.max_transfers"), self.max_transfers_spin)
 
         self.max_file_size_spin = QSpinBox()
-        self.max_file_size_spin.setRange(1, 10240) # MB
+        self.max_file_size_spin.setRange(1, 10240)  # MB
         self.max_file_size_spin.setValue(max(1, int(policy.max_file_size / (1024 * 1024))))
         self.max_file_size_spin.setSuffix(" MB")
-        quota_form.addRow("Max File Size:", self.max_file_size_spin)
+        quota_form.addRow(self._tr("admin.max_file_size"), self.max_file_size_spin)
 
         self.session_timeout_spin = QSpinBox()
         self.session_timeout_spin.setRange(60, 604800)
         self.session_timeout_spin.setValue(policy.session_timeout)
-        self.session_timeout_spin.setSuffix(" sec")
-        quota_form.addRow("Session Timeout:", self.session_timeout_spin)
+        self.session_timeout_spin.setSuffix(self._tr("admin.suf_sec"))
+        quota_form.addRow(self._tr("admin.session_timeout"), self.session_timeout_spin)
 
         layout.addWidget(quota_group)
 
         # Permissions Group
-        perm_group = QGroupBox("Service & Protocol Permissions")
+        perm_group = QGroupBox(self._tr("admin_dlg.policy_perms"))
         perm_layout = QVBoxLayout(perm_group)
 
-        self.chk_chat = QCheckBox("Allow LAN Chat")
+        self.chk_chat = QCheckBox(self._tr("admin.chk_chat"))
         self.chk_chat.setChecked(policy.allow_chat)
         perm_layout.addWidget(self.chk_chat)
 
-        self.chk_file_send = QCheckBox("Allow File Sending")
+        self.chk_file_send = QCheckBox(self._tr("admin.chk_send"))
         self.chk_file_send.setChecked(policy.allow_file_send)
         perm_layout.addWidget(self.chk_file_send)
 
-        self.chk_file_recv = QCheckBox("Allow File Receiving")
+        self.chk_file_recv = QCheckBox(self._tr("admin.chk_recv"))
         self.chk_file_recv.setChecked(policy.allow_file_receive)
         perm_layout.addWidget(self.chk_file_recv)
 
-        self.chk_tcp_client = QCheckBox("Allow TCP Client Connection")
+        self.chk_tcp_client = QCheckBox(self._tr("admin.chk_tcp_cli"))
         self.chk_tcp_client.setChecked(policy.allow_tcp_client)
         perm_layout.addWidget(self.chk_tcp_client)
 
-        self.chk_tcp_server = QCheckBox("Allow Hosting TCP Server")
+        self.chk_tcp_server = QCheckBox(self._tr("admin.chk_tcp_srv"))
         self.chk_tcp_server.setChecked(policy.allow_tcp_server)
         perm_layout.addWidget(self.chk_tcp_server)
 
-        self.chk_udp = QCheckBox("Allow UDP Messaging")
+        self.chk_udp = QCheckBox(self._tr("admin.chk_udp"))
         self.chk_udp.setChecked(policy.allow_udp)
         perm_layout.addWidget(self.chk_udp)
 
@@ -224,17 +229,17 @@ class PolicyEditDialog(QDialog):
         # Buttons
         btn_box = QHBoxLayout()
 
-        reset_btn = QPushButton("Reset to Default")
+        reset_btn = QPushButton(self._tr("admin_dlg.reset_default"))
         reset_btn.clicked.connect(self._on_reset)
         btn_box.addWidget(reset_btn)
 
         btn_box.addStretch()
 
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton(self._tr("common.cancel"))
         cancel_btn.clicked.connect(self.reject)
         btn_box.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Save Policy")
+        save_btn = QPushButton(self._tr("admin_dlg.save_policy"))
         save_btn.setObjectName("primary_button")
         save_btn.clicked.connect(self.accept)
         btn_box.addWidget(save_btn)
@@ -243,8 +248,8 @@ class PolicyEditDialog(QDialog):
 
     def _on_reset(self):
         reply = QMessageBox.question(
-            self, "Reset Policy",
-            "Are you sure you want to remove custom overrides and reset this policy to default?",
+            self, self._tr("admin_dlg.reset_title"),
+            self._tr("admin_dlg.reset_msg"),
             QMessageBox.Yes | QMessageBox.No
         )
         if reply == QMessageBox.Yes:
@@ -272,8 +277,9 @@ class EditMemberDialog(QDialog):
 
     def __init__(self, member: Member, parent=None):
         super().__init__(parent)
+        self._tr = get_language_manager().tr_key
         self._member = member
-        self.setWindowTitle(f"Edit Member: {member.username}")
+        self.setWindowTitle(self._tr("admin_dlg.edit_title", user=member.username))
         self.setMinimumWidth(380)
         from ui.themes import get_theme_manager
         get_theme_manager().apply_to(self)
@@ -287,15 +293,15 @@ class EditMemberDialog(QDialog):
 
         user_lbl = QLabel(member.username)
         user_lbl.setStyleSheet("font-weight: 700;")
-        form.addRow("Username:", user_lbl)
+        form.addRow(self._tr("admin_dlg.username"), user_lbl)
 
         self.display_name_input = QLineEdit(member.display_name or member.username)
-        form.addRow("Display Name:", self.display_name_input)
+        form.addRow(self._tr("admin_dlg.display_name"), self.display_name_input)
 
         self.password_input = QLineEdit()
         self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_input.setPlaceholderText("Leave empty to keep current password")
-        form.addRow("New Password:", self.password_input)
+        self.password_input.setPlaceholderText(self._tr("admin_dlg.new_pw_ph"))
+        form.addRow(self._tr("admin_dlg.new_pw"), self.password_input)
 
         self.status_combo = QComboBox()
         self.status_combo.addItems(["ONLINE", "OFFLINE", "DISABLED"])
@@ -304,17 +310,17 @@ class EditMemberDialog(QDialog):
             self.status_combo.setCurrentIndex(idx)
         if member.username == "admin":
             self.status_combo.setEnabled(False)
-        form.addRow("Account Status:", self.status_combo)
+        form.addRow(self._tr("admin_dlg.account_status"), self.status_combo)
 
         layout.addLayout(form)
 
         btn_box = QHBoxLayout()
         btn_box.addStretch()
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton(self._tr("common.cancel"))
         cancel_btn.clicked.connect(self.reject)
         btn_box.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Save Changes")
+        save_btn = QPushButton(self._tr("admin_dlg.save_changes"))
         save_btn.setProperty("variant", "primary")
         save_btn.clicked.connect(self.accept)
         btn_box.addWidget(save_btn)
@@ -334,10 +340,11 @@ class LoginDialog(QDialog):
     def __init__(self, member_service, parent=None):
         super().__init__(parent)
         self._member_service = member_service
+        self._tr = get_language_manager().tr_key
         self.authenticated_member: Optional[Member] = None
         self.session_token: Optional[str] = None
 
-        self.setWindowTitle("LAN Connection Manager — Sign In")
+        self.setWindowTitle(self._tr("admin_dlg.login_title"))
         self.setMinimumWidth(400)
         self.setModal(True)
 
@@ -349,12 +356,12 @@ class LoginDialog(QDialog):
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(14)
 
-        title = QLabel("LAN Connection Manager")
+        title = QLabel(self._tr("admin_dlg.login_header"))
         title.setObjectName("sectionTitle")
         title.setStyleSheet("font-size: 18px; font-weight: 700;")
         layout.addWidget(title)
 
-        sub = QLabel("Sign in with your LAN member or administrator account.")
+        sub = QLabel(self._tr("admin_dlg.login_sub"))
         sub.setProperty("role", "muted")
         sub.setWordWrap(True)
         layout.addWidget(sub)
@@ -363,15 +370,15 @@ class LoginDialog(QDialog):
         form.setSpacing(10)
 
         self.username_input = QLineEdit()
-        self.username_input.setPlaceholderText("admin or user1")
+        self.username_input.setPlaceholderText(self._tr("admin_dlg.login_user_ph"))
         self.username_input.returnPressed.connect(self._attempt_login)
-        form.addRow("Username:", self.username_input)
+        form.addRow(self._tr("admin_dlg.username"), self.username_input)
 
         self.password_input = QLineEdit()
         self.password_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self.password_input.setPlaceholderText("Enter password")
+        self.password_input.setPlaceholderText(self._tr("admin_dlg.login_pw_ph"))
         self.password_input.returnPressed.connect(self._attempt_login)
-        form.addRow("Password:", self.password_input)
+        form.addRow(self._tr("admin_dlg.login_pw"), self.password_input)
 
         layout.addLayout(form)
 
@@ -381,7 +388,7 @@ class LoginDialog(QDialog):
         self.error_label.hide()
         layout.addWidget(self.error_label)
 
-        hint = QLabel("Default seeded accounts: admin / admin123  or  user1 / user123")
+        hint = QLabel(self._tr("admin_dlg.login_hint"))
         hint.setProperty("role", "muted")
         hint.setStyleSheet("font-size: 11px;")
         layout.addWidget(hint)
@@ -389,11 +396,11 @@ class LoginDialog(QDialog):
         btn_box = QHBoxLayout()
         btn_box.addStretch()
 
-        cancel_btn = QPushButton("Exit")
+        cancel_btn = QPushButton(self._tr("admin_dlg.exit"))
         cancel_btn.clicked.connect(self.reject)
         btn_box.addWidget(cancel_btn)
 
-        self.login_btn = QPushButton("Sign In")
+        self.login_btn = QPushButton(self._tr("admin_dlg.sign_in"))
         self.login_btn.setProperty("variant", "primary")
         self.login_btn.setDefault(True)
         self.login_btn.clicked.connect(self._attempt_login)
@@ -404,7 +411,7 @@ class LoginDialog(QDialog):
         username = self.username_input.text().strip()
         password = self.password_input.text()
         if not username or not password:
-            self.error_label.setText("Please enter both username and password.")
+            self.error_label.setText(self._tr("admin_dlg.login_empty"))
             self.error_label.show()
             return
 

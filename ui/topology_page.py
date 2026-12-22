@@ -38,26 +38,30 @@ from services.network_topology_service import (
     TopologyNode,
 )
 from ui.dialogs.device_details_dialog import DeviceDetailsDialog
+from ui.themes import get_theme_manager
 
 
-_STATUS_COLORS = {
-    DeviceStatus.ONLINE.value: "#22C55E",
-    DeviceStatus.REACHABLE.value: "#22C55E",
-    DeviceStatus.OBSERVED.value: "#38BDF8",
-    DeviceStatus.STALE.value: "#F59E0B",
-    DeviceStatus.OFFLINE.value: "#EF4444",
-    DeviceStatus.UNREACHABLE.value: "#EF4444",
-    "BLOCKED": "#991B1B",
-    DeviceStatus.UNKNOWN.value: "#64748B",
-}
+def _status_colors(t) -> Dict[str, str]:
+    return {
+        DeviceStatus.ONLINE.value: t.success,
+        DeviceStatus.REACHABLE.value: t.success,
+        DeviceStatus.OBSERVED.value: t.info,
+        DeviceStatus.STALE.value: t.warning,
+        DeviceStatus.OFFLINE.value: t.danger,
+        DeviceStatus.UNREACHABLE.value: t.danger,
+        "BLOCKED": t.danger,
+        DeviceStatus.UNKNOWN.value: t.text_muted,
+    }
 
-_EDGE_COLORS = {
-    TopologyRelation.DEFAULT_GATEWAY.value: "#F59E0B",
-    TopologyRelation.SAME_SUBNET.value: "#38BDF8",
-    TopologyRelation.OBSERVED_NEIGHBOR.value: "#22C55E",
-    TopologyRelation.KNOWN_CONNECTION.value: "#A855F7",
-    TopologyRelation.UNKNOWN.value: "#4755F5",
-}
+
+def _edge_colors(t) -> Dict[str, str]:
+    return {
+        TopologyRelation.DEFAULT_GATEWAY.value: t.warning,
+        TopologyRelation.SAME_SUBNET.value: t.info,
+        TopologyRelation.OBSERVED_NEIGHBOR.value: t.success,
+        TopologyRelation.KNOWN_CONNECTION.value: t.primary,
+        TopologyRelation.UNKNOWN.value: t.text_muted,
+    }
 
 
 class _TopologyNodeItem(QGraphicsEllipseItem):
@@ -71,19 +75,20 @@ class _TopologyNodeItem(QGraphicsEllipseItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        fill = QColor(_STATUS_COLORS.get(node.status, "#64748B"))
+        t = get_theme_manager().tokens
+        fill = QColor(_status_colors(t).get(node.status, t.text_muted))
         if node.is_local:
-            fill = QColor("#6366F1")
+            fill = QColor(t.primary)
         elif node.is_gateway:
-            fill = QColor("#F59E0B")
+            fill = QColor(t.warning)
         self.setBrush(QBrush(fill))
 
-        border_color = QColor("#FFFFFF") if node.is_local or node.is_gateway else QColor("#0F172A")
+        border_color = QColor(t.text_on_primary if t.name == "dark" else t.text_primary) if (node.is_local or node.is_gateway) else QColor(t.background)
         self.setPen(QPen(border_color, 2.5 if (node.is_local or node.is_gateway) else 1.5))
 
         # Label below node
         lbl = QGraphicsSimpleTextItem(node.label, self)
-        lbl.setBrush(QBrush(QColor("#E2E8F0")))
+        lbl.setBrush(QBrush(QColor(t.text_primary)))
         font = QFont()
         font.setPointSize(8)
         lbl.setFont(font)
@@ -104,7 +109,7 @@ class _InteractiveTopologyView(QGraphicsView):
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
-        self.setBackgroundBrush(QBrush(QColor("#0F172A")))
+        self.setBackgroundBrush(QBrush(QColor(get_theme_manager().tokens.background)))
 
     def wheelEvent(self, event) -> None:
         factor = 1.15 if event.angleDelta().y() > 0 else 1 / 1.15
@@ -122,8 +127,14 @@ class TopologyPage(QWidget):
         self._device_repo = DeviceRepository(db)
         self._graph = TopologyGraph()
         self._selected_node: Optional[TopologyNode] = None
+        self._theme_mgr = get_theme_manager()
         self._setup_ui()
+        self._theme_mgr.theme_changed.connect(self._on_theme_changed)
         self.refresh()
+
+    def _on_theme_changed(self, _theme: str = "") -> None:
+        self._view.setBackgroundBrush(QBrush(QColor(self._theme_mgr.tokens.background)))
+        self._render_graph()
 
     def _setup_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -132,9 +143,9 @@ class TopologyPage(QWidget):
 
         # Header & controls
         top_row = QHBoxLayout()
-        title = QLabel("Network Topology")
-        title.setObjectName("PageTitle")
-        top_row.addWidget(title)
+        self._title_lbl = QLabel("Network Topology")
+        self._title_lbl.setObjectName("PageTitle")
+        top_row.addWidget(self._title_lbl)
         top_row.addStretch()
 
         self._search_input = QLineEdit()
@@ -144,33 +155,35 @@ class TopologyPage(QWidget):
         top_row.addWidget(self._search_input)
 
         self._ip_filter = QComboBox()
-        self._ip_filter.addItems(["All IP", "IPv4", "IPv6"])
+        self._ip_filter.addItem("All IP", "all")
+        self._ip_filter.addItem("IPv4", "IPv4")
+        self._ip_filter.addItem("IPv6", "IPv6")
         self._ip_filter.currentIndexChanged.connect(self.refresh)
         top_row.addWidget(self._ip_filter)
 
         self._type_filter = QComboBox()
-        self._type_filter.addItem("All")
+        self._type_filter.addItem("All", "All")
         for dt in DeviceType:
-            self._type_filter.addItem(dt.value)
+            self._type_filter.addItem(dt.value, dt.value)
         self._type_filter.currentIndexChanged.connect(self.refresh)
         top_row.addWidget(self._type_filter)
 
-        zoom_in_btn = QPushButton("Zoom +")
-        zoom_in_btn.clicked.connect(lambda: self._view.scale(1.2, 1.2))
-        top_row.addWidget(zoom_in_btn)
+        self._zoom_in_btn = QPushButton("Zoom +")
+        self._zoom_in_btn.clicked.connect(lambda: self._view.scale(1.2, 1.2))
+        top_row.addWidget(self._zoom_in_btn)
 
-        zoom_out_btn = QPushButton("Zoom -")
-        zoom_out_btn.clicked.connect(lambda: self._view.scale(1 / 1.2, 1 / 1.2))
-        top_row.addWidget(zoom_out_btn)
+        self._zoom_out_btn = QPushButton("Zoom -")
+        self._zoom_out_btn.clicked.connect(lambda: self._view.scale(1 / 1.2, 1 / 1.2))
+        top_row.addWidget(self._zoom_out_btn)
 
-        fit_btn = QPushButton("Fit View")
-        fit_btn.clicked.connect(self._fit_view)
-        top_row.addWidget(fit_btn)
+        self._fit_btn = QPushButton("Fit View")
+        self._fit_btn.clicked.connect(self._fit_view)
+        top_row.addWidget(self._fit_btn)
 
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setObjectName("PrimaryBtn")
-        refresh_btn.clicked.connect(self.refresh)
-        top_row.addWidget(refresh_btn)
+        self._refresh_btn = QPushButton("Refresh")
+        self._refresh_btn.setObjectName("PrimaryBtn")
+        self._refresh_btn.clicked.connect(self.refresh)
+        top_row.addWidget(self._refresh_btn)
 
         layout.addLayout(top_row)
 
@@ -188,18 +201,13 @@ class TopologyPage(QWidget):
         insp_layout.setContentsMargins(14, 14, 14, 14)
         insp_layout.setSpacing(10)
 
-        insp_title = QLabel("Node Inspector")
-        insp_title.setStyleSheet("font-size: 14px; font-weight: bold;")
-        insp_layout.addWidget(insp_title)
+        self._insp_title_lbl = QLabel("Node Inspector")
+        self._insp_title_lbl.setStyleSheet("font-size: 14px; font-weight: bold;")
+        insp_layout.addWidget(self._insp_title_lbl)
 
         self._summary_label = QLabel("Nodes: 0 | Edges: 0")
         self._summary_label.setProperty("role", "muted")
         insp_layout.addWidget(self._summary_label)
-
-        from app.i18n import get_language_manager
-        self._lang_mgr = get_language_manager()
-        self._lang_mgr.language_changed.connect(self.retranslate)
-        self.retranslate()
 
         self._inspector_text = QTextEdit()
         self._inspector_text.setReadOnly(True)
@@ -215,14 +223,38 @@ class TopologyPage(QWidget):
         body.addWidget(inspector, 1)
         layout.addLayout(body, 1)
 
+        from app.i18n import get_language_manager
+        self._lang_mgr = get_language_manager()
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
+
     def retranslate(self, _lang: str = "") -> None:
-        if hasattr(self, "_lang_mgr") and hasattr(self, "_scene"):
-            pass
+        if not hasattr(self, "_lang_mgr"):
+            return
+        tr_k = self._lang_mgr.tr_key
+        self._title_lbl.setText(tr_k("topology.title"))
+        self._search_input.setPlaceholderText(tr_k("topology.search_ph"))
+        if self._ip_filter.count() > 0:
+            self._ip_filter.setItemText(0, tr_k("topology.ip_all"))
+        if self._type_filter.count() > 0:
+            self._type_filter.setItemText(0, tr_k("topology.type_all"))
+        self._zoom_in_btn.setText(tr_k("topology.zoom_in"))
+        self._zoom_out_btn.setText(tr_k("topology.zoom_out"))
+        self._fit_btn.setText(tr_k("topology.fit_view"))
+        self._refresh_btn.setText(tr_k("topology.refresh"))
+        self._insp_title_lbl.setText(tr_k("topology.inspector_title"))
+        self._summary_label.setText(
+            tr_k("topology.summary_fmt", nodes=len(self._graph.nodes), edges=len(self._graph.edges))
+        )
+        self._inspector_text.setPlaceholderText(tr_k("topology.inspector_ph"))
+        self._open_details_btn.setText(tr_k("topology.open_details"))
+        if self._selected_node is not None:
+            self._render_inspector(self._selected_node)
 
     def refresh(self) -> None:
-        ip_txt = self._ip_filter.currentText()
-        ip_ver = 4 if ip_txt == "IPv4" else (6 if ip_txt == "IPv6" else None)
-        dev_type = self._type_filter.currentText()
+        ip_code = self._ip_filter.currentData() or "all"
+        ip_ver = 4 if ip_code == "IPv4" else (6 if ip_code == "IPv6" else None)
+        dev_type = self._type_filter.currentData() or "All"
         search = self._search_input.text().strip()
 
         self._graph = self._topology_service.build_graph(
@@ -237,7 +269,9 @@ class TopologyPage(QWidget):
         self._selected_node = None
         self._open_details_btn.setEnabled(False)
         self._summary_label.setText(
-            f"Nodes: {len(self._graph.nodes)} | Edges: {len(self._graph.edges)}"
+            self._lang_mgr.tr_key(
+                "topology.summary_fmt", nodes=len(self._graph.nodes), edges=len(self._graph.edges)
+            )
         )
 
         if not self._graph.nodes:
@@ -278,7 +312,7 @@ class TopologyPage(QWidget):
             if p1 is None or p2 is None:
                 continue
             line = QGraphicsLineItem(p1.x(), p1.y(), p2.x(), p2.y())
-            color = QColor(_EDGE_COLORS.get(edge.relation, "#64748B"))
+            color = QColor(_edge_colors(self._theme_mgr.tokens).get(edge.relation, self._theme_mgr.tokens.text_muted))
             pen = QPen(color, 1.6)
             if edge.relation == TopologyRelation.UNKNOWN.value:
                 pen.setStyle(Qt.PenStyle.DashLine)
@@ -304,21 +338,28 @@ class TopologyPage(QWidget):
     def _on_node_selected(self, node: TopologyNode) -> None:
         self._selected_node = node
         self._open_details_btn.setEnabled(node.device_id is not None)
+        self._render_inspector(node)
+
+    def _render_inspector(self, node: TopologyNode) -> None:
+        tr_k = self._lang_mgr.tr_key
         rel_lines = [
             f"- {e.relation} ({e.label})"
             for e in self._graph.edges
             if e.source_id == node.node_id or e.target_id == node.node_id
         ]
         self._inspector_text.setPlainText(
-            f"Kind: {node.node_kind}\n"
-            f"IP Address: {node.ip_address or 'N/A'}\n"
-            f"IP Version: IPv{node.ip_version}\n"
-            f"MAC Address: {node.mac_address or 'N/A'}\n"
-            f"Hostname: {node.hostname or 'N/A'}\n"
-            f"Vendor: {node.vendor or 'Unknown'}\n"
-            f"Device Type: {node.device_type}\n"
-            f"Status: {node.status}\n\n"
-            f"Relationships:\n" + ("\n".join(rel_lines) if rel_lines else "None")
+            tr_k(
+                "topology.detail_fmt",
+                kind=node.node_kind,
+                ip=node.ip_address or "N/A",
+                ver=node.ip_version,
+                mac=node.mac_address or "N/A",
+                host=node.hostname or "N/A",
+                vendor=node.vendor or tr_k("common.unknown"),
+                dtype=node.device_type,
+                status=node.status,
+                rels="\n".join(rel_lines) if rel_lines else tr_k("common.none"),
+            )
         )
 
     def _open_selected_device_details(self) -> None:

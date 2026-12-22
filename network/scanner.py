@@ -139,6 +139,14 @@ class LANScanner(QThread):
                     if ip_addr not in candidates:
                         candidates.append(ip_addr)
 
+                # In IPv6 NDP mode, also include local non-loopback IPv6 interface addresses if present
+                if self._ip_version_filter == "ipv6":
+                    iface = get_active_interface()
+                    if iface:
+                        for v6 in (iface.get("ipv6") or []):
+                            if v6 and not str(v6).startswith("::1") and v6 not in candidates:
+                                candidates.append(v6)
+
         # Apply IP version filter
         filtered: List[str] = []
         seen = set()
@@ -169,9 +177,13 @@ class LANScanner(QThread):
         discovered: List[Device] = []
 
         if not self._ip_list:
-            self.scan_error.emit(
-                "No valid IPv4/IPv6 targets to scan. Check network configuration or target input."
+            msg = (
+                "No IPv6 neighbors found in OS NDP cache."
+                if self._ip_version_filter == "ipv6" and self._include_ndp
+                else "No valid IPv4/IPv6 targets to scan. Check network configuration or target input."
             )
+            logger.warning("Scan aborted: %s", msg)
+            self.scan_error.emit(msg)
             return
 
         total = len(self._ip_list)
@@ -182,39 +194,39 @@ class LANScanner(QThread):
         )
 
         completed = 0
-
+        executor = ThreadPoolExecutor(max_workers=self._thread_count)
         try:
-            with ThreadPoolExecutor(max_workers=self._thread_count) as executor:
-                future_to_ip = {
-                    executor.submit(self._scan_host, ip): ip
-                    for ip in self._ip_list
-                }
+            future_to_ip = {
+                executor.submit(self._scan_host, ip): ip
+                for ip in self._ip_list
+            }
 
-                for future in as_completed(future_to_ip):
-                    if self._stop_flag:
-                        executor.shutdown(wait=False, cancel_futures=True)
-                        self.scan_status.emit("Scan cancelled")
-                        logger.info("Scan cancelled by user")
-                        break
+            for future in as_completed(future_to_ip):
+                if self._stop_flag:
+                    self.scan_status.emit("Scan cancelled")
+                    logger.info("Scan cancelled by user")
+                    break
 
-                    completed += 1
-                    self.scan_progress.emit(completed, total)
+                completed += 1
+                self.scan_progress.emit(completed, total)
 
-                    try:
-                        device, obs = future.result()
+                try:
+                    device, obs = future.result()
+                    if device and device.is_online:
                         if obs:
                             self._observations.append(obs)
                             self.observation_found.emit(obs)
-                        if device and device.is_online:
-                            discovered.append(device)
-                            self.device_found.emit(device)
-                    except Exception as e:
-                        logger.debug("Scan error for a host: %s", e)
+                        discovered.append(device)
+                        self.device_found.emit(device)
+                except Exception as e:
+                    logger.debug("Scan error for a host: %s", e)
 
         except Exception as e:
             self.scan_error.emit(f"Scan failed: {str(e)}")
             logger.error("Scan failed: %s", e)
             return
+        finally:
+            executor.shutdown(wait=not self._stop_flag, cancel_futures=self._stop_flag)
 
         if not self._stop_flag:
             v4_cnt = sum(1 for d in discovered if d.ip_version == 4)
@@ -227,8 +239,10 @@ class LANScanner(QThread):
 
         self.scan_complete.emit(discovered)
 
-    def _scan_host(self, ip: str) -> tuple[Device, DiscoveryObservation]:
+    def _scan_host(self, ip: str) -> tuple[Optional[Device], Optional[DiscoveryObservation]]:
         """Scan a single IPv4 or IPv6 host using ICMP/ICMPv6, Neighbor Cache, and optional TCP probe."""
+        if self._stop_flag:
+            return None, None
         parsed = parse_ip_address(ip)
         ip_ver = parsed.version if parsed else (6 if ':' in ip else 4)
         scope_id = (parsed.scope_id or "") if parsed else ""

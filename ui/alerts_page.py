@@ -30,13 +30,15 @@ from app.constants import EventSeverity
 from database.database import DatabaseManager as Database
 from database.models import NetworkEvent
 from services.network_event_service import NetworkEventService
+from ui.themes import get_theme_manager
 
 
-_SEVERITY_COLORS = {
-    EventSeverity.INFO.value: "#38BDF8",
-    EventSeverity.WARNING.value: "#F59E0B",
-    EventSeverity.CRITICAL.value: "#EF4444",
-}
+def _severity_colors(t) -> dict[str, str]:
+    return {
+        EventSeverity.INFO.value: t.info,
+        EventSeverity.WARNING.value: t.warning,
+        EventSeverity.CRITICAL.value: t.danger,
+    }
 
 
 class AlertsPage(QWidget):
@@ -97,13 +99,15 @@ class AlertsPage(QWidget):
         filter_row.addWidget(self._search_input, 2)
 
         self._severity_combo = QComboBox()
-        self._severity_combo.addItems(["All Severities", EventSeverity.INFO.value, EventSeverity.WARNING.value, EventSeverity.CRITICAL.value])
+        self._severity_combo.addItem("All Severities", "all")
+        for s in (EventSeverity.INFO.value, EventSeverity.WARNING.value, EventSeverity.CRITICAL.value):
+            self._severity_combo.addItem(s, s)
         self._severity_combo.currentIndexChanged.connect(self.refresh)
         filter_row.addWidget(self._severity_combo)
 
         self._type_combo = QComboBox()
-        self._type_combo.addItems([
-            "All Event Types",
+        self._type_combo.addItem("All Event Types", "all")
+        for et in (
             "NEW_DEVICE",
             "DEVICE_RECOVERED",
             "DEVICE_STALE",
@@ -115,7 +119,8 @@ class AlertsPage(QWidget):
             "INTERFACE_DOWN",
             "GATEWAY_CHANGED",
             "DISCOVERY_FAILED",
-        ])
+        ):
+            self._type_combo.addItem(et, et)
         self._type_combo.currentIndexChanged.connect(self.refresh)
         filter_row.addWidget(self._type_combo)
 
@@ -147,9 +152,9 @@ class AlertsPage(QWidget):
         detail_frame.setObjectName("Card")
         detail_layout = QVBoxLayout(detail_frame)
         detail_layout.setContentsMargins(12, 10, 12, 10)
-        detail_title = QLabel("Event Details")
-        detail_title.setStyleSheet("font-weight: bold;")
-        detail_layout.addWidget(detail_title)
+        self._detail_title_lbl = QLabel("Event Details")
+        self._detail_title_lbl.setStyleSheet("font-weight: bold;")
+        detail_layout.addWidget(self._detail_title_lbl)
 
         self._details_text = QTextEdit()
         self._details_text.setReadOnly(True)
@@ -158,15 +163,44 @@ class AlertsPage(QWidget):
         detail_layout.addWidget(self._details_text)
         layout.addWidget(detail_frame, 1)
 
+        # Ensure initial translation applies after all widgets exist
+        self.retranslate()
+
     def retranslate(self, _lang: str = "") -> None:
-        if hasattr(self, "_lang_mgr") and hasattr(self, "_page_title_lbl"):
-            self._page_title_lbl.setText(self._lang_mgr.tr_key("alerts.title"))
+        if not hasattr(self, "_lang_mgr") or not hasattr(self, "_page_title_lbl"):
+            return
+        tr_k = self._lang_mgr.tr_key
+        self._page_title_lbl.setText(tr_k("alerts.title"))
+        if hasattr(self, "_mark_read_btn"):
+            self._mark_read_btn.setText(tr_k("alerts.mark_read"))
+            self._mark_all_btn.setText(tr_k("alerts.mark_all_read"))
+            self._refresh_btn.setText(tr_k("alerts.refresh"))
+        if hasattr(self, "_search_input"):
+            self._search_input.setPlaceholderText(tr_k("alerts.search_ph"))
+            if self._severity_combo.count() > 0:
+                self._severity_combo.setItemText(0, tr_k("alerts.sev_all"))
+            if self._type_combo.count() > 0:
+                self._type_combo.setItemText(0, tr_k("alerts.type_all"))
+            self._unread_only_cb.setText(tr_k("alerts.unread_only"))
+        if hasattr(self, "_table"):
+            self._table.setHorizontalHeaderLabels([
+                tr_k("alerts.col_ts"),
+                tr_k("alerts.col_sev"),
+                tr_k("alerts.col_type"),
+                tr_k("alerts.col_ip"),
+                tr_k("alerts.col_msg"),
+                tr_k("alerts.col_status"),
+            ])
+        if hasattr(self, "_detail_title_lbl"):
+            self._detail_title_lbl.setText(tr_k("alerts.details_title"))
+            self._details_text.setPlaceholderText(tr_k("alerts.details_ph"))
+            self._unread_badge.setText(tr_k("alerts.unread_fmt", count=self._event_service.count_unread()))
 
     def refresh(self) -> None:
-        sev = self._severity_combo.currentText()
-        severity_filter = None if sev == "All Severities" else sev
-        ev_type = self._type_combo.currentText()
-        type_filter = None if ev_type == "All Event Types" else ev_type
+        sev_code = self._severity_combo.currentData() or "all"
+        severity_filter = None if sev_code == "all" else sev_code
+        ev_code = self._type_combo.currentData() or "all"
+        type_filter = None if ev_code == "all" else ev_code
         unread_only = self._unread_only_cb.isChecked()
         search = self._search_input.text().strip()
 
@@ -178,6 +212,7 @@ class AlertsPage(QWidget):
             limit=300,
         )
 
+        tr_k = self._lang_mgr.tr_key
         self._table.setRowCount(0)
         for ev in self._events:
             r = self._table.rowCount()
@@ -185,11 +220,12 @@ class AlertsPage(QWidget):
             ts_item = QTableWidgetItem((ev.created_at or "")[:19].replace("T", " "))
             ts_item.setData(Qt.ItemDataRole.UserRole, ev.id)
             sev_item = QTableWidgetItem(ev.severity)
-            sev_item.setForeground(QColor(_SEVERITY_COLORS.get(ev.severity, "#E2E8F0")))
+            t = get_theme_manager().tokens
+            sev_item.setForeground(QColor(_severity_colors(t).get(ev.severity, t.text_primary)))
             type_item = QTableWidgetItem(ev.event_type)
             ip_item = QTableWidgetItem(ev.device_label or "—")
             msg_item = QTableWidgetItem(ev.title)
-            status_item = QTableWidgetItem("Read" if ev.is_read else "Unread")
+            status_item = QTableWidgetItem(tr_k("common.read" if ev.is_read else "common.unread"))
 
             if not ev.is_read:
                 bold = QFont()
@@ -205,7 +241,7 @@ class AlertsPage(QWidget):
             self._table.setItem(r, 5, status_item)
 
         unread = self._event_service.count_unread()
-        self._unread_badge.setText(f"{unread} unread")
+        self._unread_badge.setText(tr_k("alerts.unread_fmt", count=unread))
         self.unread_count_changed.emit(unread)
 
     def _on_selection_changed(self) -> None:
@@ -214,12 +250,17 @@ class AlertsPage(QWidget):
             self._details_text.clear()
             return
         ev = self._events[row]
+        tr_k = self._lang_mgr.tr_key
         self._details_text.setPlainText(
-            f"Event: {ev.event_type} [{ev.severity}]\n"
-            f"Timestamp: {ev.created_at}\n"
-            f"Device / IP: {ev.device_label or 'N/A'}\n"
-            f"Message: {ev.title}\n"
-            f"Details: {ev.description or 'None'}"
+            tr_k(
+                "alerts.detail_fmt",
+                etype=ev.event_type,
+                sev=ev.severity,
+                ts=ev.created_at,
+                ip=ev.device_label or "N/A",
+                msg=ev.title,
+                details=ev.description or tr_k("common.none"),
+            )
         )
 
     def _mark_selected_read(self) -> None:

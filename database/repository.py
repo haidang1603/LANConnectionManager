@@ -1980,6 +1980,21 @@ class ResourceEventRepository:
         )
 
 
+def _normalize_ip(ip_address: str) -> str:
+    """Normalize IP strings (including IPv4-mapped IPv6 like ::ffff:192.168.1.15 -> 192.168.1.15)."""
+    raw = (ip_address or "").strip().strip("[]")
+    if not raw:
+        return ""
+    try:
+        import ipaddress
+        parsed = ipaddress.ip_address(raw)
+        if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+            return str(parsed.ipv4_mapped)
+        return str(parsed)
+    except ValueError:
+        return raw
+
+
 class DeviceBlockRepository:
     """Repository for application-level device/IP blocks."""
 
@@ -1994,31 +2009,34 @@ class DeviceBlockRepository:
         reason: str = "",
         blocked_by: str = "admin",
     ) -> int:
+        clean_ip = _normalize_ip(ip_address)
         # Deactivate prior active blocks for same IP to avoid duplicates
         self.db.execute(
             "UPDATE device_blocks SET is_active = 0, unblocked_at = datetime('now') WHERE ip_address = ? AND is_active = 1",
-            (ip_address,),
+            (clean_ip,),
         )
         cursor = self.db.execute(
             """INSERT INTO device_blocks (device_id, ip_address, mac_address, reason, blocked_by, is_active)
                VALUES (?, ?, ?, ?, ?, 1)""",
-            (device_id, ip_address, mac_address or "", reason or "Administrative device block", blocked_by),
+            (device_id, clean_ip, mac_address or "", reason or "Administrative device block", blocked_by),
         )
         return cursor.lastrowid
 
     def unblock_device(self, ip_address: str) -> bool:
+        clean_ip = _normalize_ip(ip_address)
         cursor = self.db.execute(
             "UPDATE device_blocks SET is_active = 0, unblocked_at = datetime('now') WHERE ip_address = ? AND is_active = 1",
-            (ip_address,),
+            (clean_ip,),
         )
         return cursor.rowcount > 0
 
     def is_ip_blocked(self, ip_address: str) -> bool:
-        if not ip_address:
+        clean_ip = _normalize_ip(ip_address)
+        if not clean_ip:
             return False
         row = self.db.fetch_one(
             "SELECT id FROM device_blocks WHERE ip_address = ? AND is_active = 1 LIMIT 1",
-            (ip_address,),
+            (clean_ip,),
         )
         return row is not None
 
@@ -2151,11 +2169,12 @@ class DeviceResourceQuotaRepository:
         return dict(row) if row else None
 
     def get_by_ip(self, ip_address: str) -> Optional[dict]:
-        if not ip_address:
+        clean_ip = _normalize_ip(ip_address)
+        if not clean_ip:
             return None
         row = self.db.fetch_one(
             "SELECT * FROM device_resource_quotas WHERE ip_address = ? ORDER BY id DESC LIMIT 1",
-            (ip_address,),
+            (clean_ip,),
         )
         return dict(row) if row else None
 
@@ -2164,13 +2183,14 @@ class DeviceResourceQuotaRepository:
         return [dict(r) for r in rows]
 
     def add_used_bytes(self, ip_address: str, delta_bytes: int) -> None:
-        if not ip_address or delta_bytes <= 0:
+        clean_ip = _normalize_ip(ip_address)
+        if not clean_ip or delta_bytes <= 0:
             return
         self.db.execute(
             """UPDATE device_resource_quotas
                SET used_bytes = used_bytes + ?, updated_at = datetime('now')
                WHERE ip_address = ?""",
-            (int(delta_bytes), ip_address),
+            (int(delta_bytes), clean_ip),
         )
 
     def reset_usage(self, device_id: int) -> bool:

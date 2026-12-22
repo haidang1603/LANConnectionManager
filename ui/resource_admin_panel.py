@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.constants import PolicyScope, PolicyType
+from app.i18n import get_language_manager
 from database.database import DatabaseManager
 from database.models import ResourcePolicy
 from database.repository import TransferUsageRepository
@@ -42,6 +43,7 @@ from services.resource_policy_service import ResourcePolicyService
 from services.resource_usage_service import ResourceUsageService
 from services.transfer_quota_service import TransferQuotaService
 from ui.components import StatCard
+from ui.themes import get_theme_manager
 from utils.helpers import format_bytes, format_speed
 
 
@@ -51,7 +53,8 @@ class _PolicyEditorDialog(QDialog):
     def __init__(self, policy: Optional[ResourcePolicy] = None, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._policy = policy
-        self.setWindowTitle("Edit Resource Policy" if policy else "Create Resource Policy")
+        tr_k = get_language_manager().tr_key
+        self.setWindowTitle(tr_k("res_admin.dlg_edit_title" if policy else "res_admin.dlg_create_title"))
         self.resize(480, 360)
 
         layout = QVBoxLayout(self)
@@ -75,24 +78,24 @@ class _PolicyEditorDialog(QDialog):
                 self._scope_combo.setCurrentIndex(idx)
 
         self._scope_id_input = QLineEdit(str(policy.scope_id) if (policy and policy.scope_id is not None) else "")
-        self._scope_id_input.setPlaceholderText("Optional Role/User ID (leave blank for GLOBAL)")
+        self._scope_id_input.setPlaceholderText(tr_k("res_admin.dlg_scope_ph"))
 
         default_cfg = policy.configuration_json if policy else json.dumps({"max_connections": 5}, indent=2)
         self._cfg_edit = QTextEdit()
         self._cfg_edit.setPlainText(default_cfg)
 
-        form.addRow("Policy Name:", self._name_input)
-        form.addRow("Policy Type:", self._type_combo)
-        form.addRow("Scope Type:", self._scope_combo)
-        form.addRow("Scope ID:", self._scope_id_input)
-        form.addRow("Configuration JSON:", self._cfg_edit)
+        form.addRow(tr_k("res_admin.dlg_name"), self._name_input)
+        form.addRow(tr_k("res_admin.dlg_type"), self._type_combo)
+        form.addRow(tr_k("res_admin.dlg_scope"), self._scope_combo)
+        form.addRow(tr_k("res_admin.dlg_scope_id"), self._scope_id_input)
+        form.addRow(tr_k("res_admin.dlg_cfg"), self._cfg_edit)
         layout.addLayout(form)
 
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        cancel_btn = QPushButton("Cancel")
+        cancel_btn = QPushButton(tr_k("common.cancel"))
         cancel_btn.clicked.connect(self.reject)
-        save_btn = QPushButton("Save Policy")
+        save_btn = QPushButton(tr_k("res_admin.dlg_save"))
         save_btn.setObjectName("PrimaryBtn")
         save_btn.clicked.connect(self.accept)
         btn_row.addWidget(cancel_btn)
@@ -157,13 +160,11 @@ class ResourceAdminPanel(QWidget):
         self._hdr_lbl.setStyleSheet("font-size: 15px; font-weight: bold;")
         top_bar.addWidget(self._hdr_lbl)
 
-        from app.i18n import get_language_manager
         self._lang_mgr = get_language_manager()
-        self._lang_mgr.language_changed.connect(self.retranslate)
         top_bar.addStretch()
-        refresh_btn = QPushButton("Refresh Resource Data")
-        refresh_btn.clicked.connect(self.refresh_all)
-        top_bar.addWidget(refresh_btn)
+        self._refresh_btn = QPushButton("Refresh Resource Data")
+        self._refresh_btn.clicked.connect(self.refresh_all)
+        top_bar.addWidget(self._refresh_btn)
         layout.addLayout(top_bar)
 
         self._sub_tabs = QTabWidget()
@@ -174,9 +175,86 @@ class ResourceAdminPanel(QWidget):
         self._sub_tabs.addTab(self._build_users_tab(), "User Resources")
         layout.addWidget(self._sub_tabs, 1)
 
+        self._lang_mgr.language_changed.connect(self.retranslate)
+        self.retranslate()
+
     def retranslate(self, _lang: str = "") -> None:
-        if hasattr(self, "_lang_mgr") and hasattr(self, "_hdr_lbl"):
-            pass
+        if not hasattr(self, "_lang_mgr") or not hasattr(self, "_hdr_lbl"):
+            return
+        tr_k = self._lang_mgr.tr_key
+        self._hdr_lbl.setText(tr_k("res_admin.title"))
+        self._refresh_btn.setText(tr_k("res_admin.refresh"))
+        self._sub_tabs.setTabText(0, tr_k("res_admin.tab_overview"))
+        self._sub_tabs.setTabText(1, tr_k("res_admin.tab_connections"))
+        self._sub_tabs.setTabText(2, tr_k("res_admin.tab_transfers"))
+        self._sub_tabs.setTabText(3, tr_k("res_admin.tab_policies"))
+        self._sub_tabs.setTabText(4, tr_k("res_admin.tab_users"))
+        for card, tkey, skey in (
+            (self._kpi_active_conns, "res_admin.kpi_active_conns", "res_admin.kpi_active_conns_sub"),
+            (self._kpi_tcp_udp, "res_admin.kpi_tcp_udp", "res_admin.kpi_tcp_udp_sub"),
+            (self._kpi_active_ft, "res_admin.kpi_active_ft", "res_admin.kpi_active_ft_sub"),
+            (self._kpi_uploaded, "res_admin.kpi_uploaded", "res_admin.kpi_uploaded_sub"),
+            (self._kpi_downloaded, "res_admin.kpi_downloaded", "res_admin.kpi_downloaded_sub"),
+            (self._kpi_speed, "res_admin.kpi_speed", "res_admin.kpi_speed_sub"),
+            (self._kpi_quota_warn, "res_admin.kpi_quota_warn", "res_admin.kpi_quota_warn_sub"),
+            (self._kpi_policies, "res_admin.kpi_policies", "res_admin.kpi_policies_sub"),
+            (self._kpi_violations, "res_admin.kpi_violations", "res_admin.kpi_violations_sub"),
+        ):
+            card.set_title(tr_k(tkey))
+            card.set_subtitle(tr_k(skey))
+        self._report_lbl.setText(tr_k("res_admin.report_label"))
+        for idx, key in enumerate(("res_admin.preset_today", "res_admin.preset_7d", "res_admin.preset_30d")):
+            if idx < self._report_preset.count():
+                self._report_preset.setItemText(idx, tr_k(key))
+        self._conn_proto_lbl.setText(tr_k("res_admin.protocol_lbl"))
+        self._conn_ip_lbl.setText(tr_k("res_admin.ip_ver_lbl"))
+        if self._conn_proto_filter.count() > 0:
+            self._conn_proto_filter.setItemText(0, tr_k("common.all"))
+        if self._conn_ip_filter.count() > 0:
+            self._conn_ip_filter.setItemText(0, tr_k("topology.ip_all"))
+        self._disc_btn.setText(tr_k("res_admin.disconnect_btn"))
+        self._rejected_lbl.setText(tr_k("res_admin.rejected_hdr"))
+        self._new_pol_btn.setText(tr_k("res_admin.create_policy"))
+        self._edit_pol_btn.setText(tr_k("res_admin.edit_selected"))
+        self._toggle_pol_btn.setText(tr_k("res_admin.toggle_selected"))
+        self._del_pol_btn.setText(tr_k("res_admin.delete_selected"))
+        self._violations_lbl.setText(tr_k("res_admin.violations_hdr"))
+        self._active_conn_table.setHorizontalHeaderLabels([
+            tr_k("res_admin.col_session_key"), tr_k("res_admin.col_user"),
+            tr_k("res_admin.col_type"), tr_k("res_admin.col_protocol"),
+            tr_k("res_admin.col_ver"), tr_k("res_admin.col_remote"),
+            tr_k("res_admin.col_started"), tr_k("res_admin.col_status"),
+        ])
+        self._rejected_conn_table.setHorizontalHeaderLabels([
+            tr_k("res_admin.col_user"), tr_k("res_admin.col_type"),
+            tr_k("res_admin.col_protocol"), tr_k("res_admin.col_remote"),
+            tr_k("res_admin.col_reason"), tr_k("res_admin.col_ts"),
+        ])
+        self._transfers_table.setHorizontalHeaderLabels([
+            "ID", tr_k("res_admin.col_user_id"), tr_k("res_admin.col_filename"),
+            tr_k("res_admin.col_direction"), tr_k("res_admin.col_declared"),
+            tr_k("res_admin.col_transferred"), tr_k("res_admin.col_avg_speed"),
+            tr_k("res_admin.col_status"), tr_k("res_admin.col_started"),
+        ])
+        self._policies_table.setHorizontalHeaderLabels([
+            "ID", tr_k("res_admin.col_name"), tr_k("res_admin.col_type"),
+            tr_k("res_admin.col_scope"), tr_k("res_admin.col_scope_id"),
+            tr_k("res_admin.col_enabled"), tr_k("res_admin.col_cfg"),
+        ])
+        self._violations_table.setHorizontalHeaderLabels([
+            tr_k("res_admin.col_ts"), tr_k("res_admin.col_sev"),
+            tr_k("res_admin.col_type"), tr_k("res_admin.col_resource"),
+            tr_k("res_admin.col_value"), tr_k("res_admin.col_threshold"),
+            tr_k("res_admin.col_msg"),
+        ])
+        self._users_table.setHorizontalHeaderLabels([
+            tr_k("res_admin.col_user"), tr_k("res_admin.col_role"),
+            tr_k("res_admin.col_active_conns"), tr_k("res_admin.col_daily_up"),
+            tr_k("res_admin.col_daily_down"), tr_k("res_admin.col_daily_quota"),
+            tr_k("res_admin.col_monthly_quota"), tr_k("res_admin.col_perms"),
+        ])
+        if hasattr(self, "_report_summary_lbl") and self._sub_tabs.isVisible():
+            self._refresh_report()
 
     @staticmethod
     def _make_table(headers: list[str]) -> QTableWidget:
@@ -199,15 +277,16 @@ class ResourceAdminPanel(QWidget):
 
         grid = QGridLayout()
         grid.setSpacing(10)
-        self._kpi_active_conns = StatCard("ACTIVE CONNECTIONS", "0", "Managed sessions", "#38BDF8")
-        self._kpi_tcp_udp = StatCard("TCP / UDP SESSIONS", "0 / 0", "Active protocol split", "#22C55E")
-        self._kpi_active_ft = StatCard("ACTIVE TRANSFERS", "0", "Concurrent transfers", "#A855F7")
-        self._kpi_uploaded = StatCard("TOTAL UPLOADED", "0 B", "Recorded transfer volume", "#00D4FF")
-        self._kpi_downloaded = StatCard("TOTAL DOWNLOADED", "0 B", "Recorded transfer volume", "#10B981")
-        self._kpi_speed = StatCard("CURRENT SPEED", "0 B/s", "Active transfer rate", "#F59E0B")
-        self._kpi_quota_warn = StatCard("APPROACHING QUOTA", "0", "Users >= 80% daily quota", "#EF4444")
-        self._kpi_policies = StatCard("ACTIVE POLICIES", "0", "Enabled unified policies", "#6366F1")
-        self._kpi_violations = StatCard("RECENT VIOLATIONS", "0", "Resource threshold alerts", "#F97316")
+        t = get_theme_manager().tokens
+        self._kpi_active_conns = StatCard("ACTIVE CONNECTIONS", "0", "Managed sessions", t.info)
+        self._kpi_tcp_udp = StatCard("TCP / UDP SESSIONS", "0 / 0", "Active protocol split", t.success)
+        self._kpi_active_ft = StatCard("ACTIVE TRANSFERS", "0", "Concurrent transfers", t.primary)
+        self._kpi_uploaded = StatCard("TOTAL UPLOADED", "0 B", "Recorded transfer volume", t.info)
+        self._kpi_downloaded = StatCard("TOTAL DOWNLOADED", "0 B", "Recorded transfer volume", t.success)
+        self._kpi_speed = StatCard("CURRENT SPEED", "0 B/s", "Active transfer rate", t.warning)
+        self._kpi_quota_warn = StatCard("APPROACHING QUOTA", "0", "Users >= 80% daily quota", t.danger)
+        self._kpi_policies = StatCard("ACTIVE POLICIES", "0", "Enabled unified policies", t.primary)
+        self._kpi_violations = StatCard("RECENT VIOLATIONS", "0", "Resource threshold alerts", t.warning)
 
         cards = [
             self._kpi_active_conns, self._kpi_tcp_udp, self._kpi_active_ft,
@@ -223,16 +302,19 @@ class ResourceAdminPanel(QWidget):
         rep_frame.setObjectName("Card")
         rep_layout = QVBoxLayout(rep_frame)
         rep_top = QHBoxLayout()
-        rep_top.addWidget(QLabel("Historical Transfer Report:"))
+        self._report_lbl = QLabel("Historical Transfer Report:")
+        rep_top.addWidget(self._report_lbl)
         self._report_preset = QComboBox()
-        self._report_preset.addItems(["today", "7d", "30d"])
-        self._report_preset.setCurrentText("7d")
+        self._report_preset.addItem("today", "today")
+        self._report_preset.addItem("7d", "7d")
+        self._report_preset.addItem("30d", "30d")
+        self._report_preset.setCurrentIndex(1)
         self._report_preset.currentIndexChanged.connect(self._refresh_report)
         rep_top.addWidget(self._report_preset)
         rep_top.addStretch()
         rep_layout.addLayout(rep_top)
 
-        self._report_summary_lbl = QLabel("No transfer records in selected period.")
+        self._report_summary_lbl = QLabel(self._lang_mgr.tr_key("res_admin.report_empty"))
         rep_layout.addWidget(self._report_summary_lbl)
         layout.addWidget(rep_frame)
         layout.addStretch()
@@ -248,21 +330,27 @@ class ResourceAdminPanel(QWidget):
 
         flt = QHBoxLayout()
         self._conn_proto_filter = QComboBox()
-        self._conn_proto_filter.addItems(["ALL", "TCP", "UDP"])
+        self._conn_proto_filter.addItem("ALL", "ALL")
+        self._conn_proto_filter.addItem("TCP", "TCP")
+        self._conn_proto_filter.addItem("UDP", "UDP")
         self._conn_proto_filter.currentIndexChanged.connect(self._refresh_connections)
-        flt.addWidget(QLabel("Protocol:"))
+        self._conn_proto_lbl = QLabel("Protocol:")
+        flt.addWidget(self._conn_proto_lbl)
         flt.addWidget(self._conn_proto_filter)
 
         self._conn_ip_filter = QComboBox()
-        self._conn_ip_filter.addItems(["All IP", "IPv4", "IPv6"])
+        self._conn_ip_filter.addItem("All IP", "all")
+        self._conn_ip_filter.addItem("IPv4", "IPv4")
+        self._conn_ip_filter.addItem("IPv6", "IPv6")
         self._conn_ip_filter.currentIndexChanged.connect(self._refresh_connections)
-        flt.addWidget(QLabel("IP Version:"))
+        self._conn_ip_lbl = QLabel("IP Version:")
+        flt.addWidget(self._conn_ip_lbl)
         flt.addWidget(self._conn_ip_filter)
         flt.addStretch()
 
-        disc_btn = QPushButton("Disconnect Selected Session")
-        disc_btn.clicked.connect(self._disconnect_selected_session)
-        flt.addWidget(disc_btn)
+        self._disc_btn = QPushButton("Disconnect Selected Session")
+        self._disc_btn.clicked.connect(self._disconnect_selected_session)
+        flt.addWidget(self._disc_btn)
         layout.addLayout(flt)
 
         self._active_conn_table = self._make_table(
@@ -270,7 +358,8 @@ class ResourceAdminPanel(QWidget):
         )
         layout.addWidget(self._active_conn_table, 2)
 
-        layout.addWidget(QLabel("Recent Rejected Connection Attempts"))
+        self._rejected_lbl = QLabel("Recent Rejected Connection Attempts")
+        layout.addWidget(self._rejected_lbl)
         self._rejected_conn_table = self._make_table(
             ["User", "Type", "Protocol", "Remote", "Reason", "Timestamp (UTC)"]
         )
@@ -295,22 +384,22 @@ class ResourceAdminPanel(QWidget):
         layout = QVBoxLayout(w)
 
         btn_row = QHBoxLayout()
-        new_btn = QPushButton("Create Policy")
-        new_btn.setObjectName("PrimaryBtn")
-        new_btn.clicked.connect(self._create_policy)
-        btn_row.addWidget(new_btn)
+        self._new_pol_btn = QPushButton("Create Policy")
+        self._new_pol_btn.setObjectName("PrimaryBtn")
+        self._new_pol_btn.clicked.connect(self._create_policy)
+        btn_row.addWidget(self._new_pol_btn)
 
-        edit_btn = QPushButton("Edit Selected")
-        edit_btn.clicked.connect(self._edit_selected_policy)
-        btn_row.addWidget(edit_btn)
+        self._edit_pol_btn = QPushButton("Edit Selected")
+        self._edit_pol_btn.clicked.connect(self._edit_selected_policy)
+        btn_row.addWidget(self._edit_pol_btn)
 
-        toggle_btn = QPushButton("Enable / Disable")
-        toggle_btn.clicked.connect(self._toggle_selected_policy)
-        btn_row.addWidget(toggle_btn)
+        self._toggle_pol_btn = QPushButton("Enable / Disable")
+        self._toggle_pol_btn.clicked.connect(self._toggle_selected_policy)
+        btn_row.addWidget(self._toggle_pol_btn)
 
-        del_btn = QPushButton("Delete Selected")
-        del_btn.clicked.connect(self._delete_selected_policy)
-        btn_row.addWidget(del_btn)
+        self._del_pol_btn = QPushButton("Delete Selected")
+        self._del_pol_btn.clicked.connect(self._delete_selected_policy)
+        btn_row.addWidget(self._del_pol_btn)
         btn_row.addStretch()
         layout.addLayout(btn_row)
 
@@ -319,7 +408,8 @@ class ResourceAdminPanel(QWidget):
         )
         layout.addWidget(self._policies_table, 2)
 
-        layout.addWidget(QLabel("Recent Resource Threshold & Policy Violations"))
+        self._violations_lbl = QLabel("Recent Resource Threshold & Policy Violations")
+        layout.addWidget(self._violations_lbl)
         self._violations_table = self._make_table(
             ["Timestamp (UTC)", "Severity", "Type", "Resource", "Value", "Threshold", "Message"]
         )
@@ -360,20 +450,23 @@ class ResourceAdminPanel(QWidget):
         self._kpi_violations.set_value(str(s["recent_violations_count"]))
 
     def _refresh_report(self) -> None:
-        preset = self._report_preset.currentText()
+        preset = self._report_preset.currentData() or "7d"
         rep = self.usage_service.get_historical_report(preset=preset)
         self._report_summary_lbl.setText(
-            f"Transfers: {rep['total_transfers']}  |  "
-            f"Uploaded: {format_bytes(rep['upload_volume_bytes'])}  |  "
-            f"Downloaded: {format_bytes(rep['download_volume_bytes'])}  |  "
-            f"Avg Speed: {format_speed(rep['avg_speed_bps'])}  |  "
-            f"Peak Speed: {format_speed(rep['peak_speed_bps'])}"
+            self._lang_mgr.tr_key(
+                "res_admin.report_fmt",
+                count=rep['total_transfers'],
+                up=format_bytes(rep['upload_volume_bytes']),
+                down=format_bytes(rep['download_volume_bytes']),
+                avg=format_speed(rep['avg_speed_bps']),
+                peak=format_speed(rep['peak_speed_bps']),
+            )
         )
 
     def _refresh_connections(self) -> None:
-        proto = self._conn_proto_filter.currentText()
-        ip_txt = self._conn_ip_filter.currentText()
-        ip_ver = 4 if ip_txt == "IPv4" else (6 if ip_txt == "IPv6" else None)
+        proto = self._conn_proto_filter.currentData() or "ALL"
+        ip_code = self._conn_ip_filter.currentData() or "all"
+        ip_ver = 4 if ip_code == "IPv4" else (6 if ip_code == "IPv6" else None)
         sessions = self.conn_limit_service.get_active_sessions(protocol=proto, ip_version=ip_ver)
 
         self._active_conn_table.setRowCount(0)
@@ -430,7 +523,9 @@ class ResourceAdminPanel(QWidget):
             self._policies_table.setItem(r, 2, QTableWidgetItem(p.policy_type))
             self._policies_table.setItem(r, 3, QTableWidgetItem(p.scope_type))
             self._policies_table.setItem(r, 4, QTableWidgetItem(str(p.scope_id) if p.scope_id is not None else "—"))
-            self._policies_table.setItem(r, 5, QTableWidgetItem("Yes" if p.is_enabled else "No"))
+            self._policies_table.setItem(
+                r, 5, QTableWidgetItem(self._lang_mgr.tr_key("common.yes" if p.is_enabled else "common.no"))
+            )
             self._policies_table.setItem(r, 6, QTableWidgetItem(p.configuration_json))
 
         alerts = self.alert_service.get_recent_alerts(limit=50)
@@ -482,7 +577,7 @@ class ResourceAdminPanel(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             ok, msg, _ = self.policy_service.save_unified_policy(self.actor_name, dlg.get_policy())
             if not ok:
-                QMessageBox.warning(self, "Invalid Policy", msg)
+                QMessageBox.warning(self, self._lang_mgr.tr_key("res_admin.invalid_policy"), msg)
             self.refresh_all()
 
     def _edit_selected_policy(self) -> None:
@@ -496,7 +591,7 @@ class ResourceAdminPanel(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             ok, msg, _ = self.policy_service.save_unified_policy(self.actor_name, dlg.get_policy())
             if not ok:
-                QMessageBox.warning(self, "Invalid Policy", msg)
+                QMessageBox.warning(self, self._lang_mgr.tr_key("res_admin.invalid_policy"), msg)
             self.refresh_all()
 
     def _toggle_selected_policy(self) -> None:

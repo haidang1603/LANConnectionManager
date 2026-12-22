@@ -489,24 +489,31 @@ class EmptyState(QFrame):
         self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._icon_lbl, alignment=Qt.AlignmentFlag.AlignCenter)
 
-        title_lbl = QLabel(title, self)
-        title_lbl.setObjectName("sectionTitle")
-        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title_lbl)
+        self._title_lbl = QLabel(title, self)
+        self._title_lbl.setObjectName("sectionTitle")
+        self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._title_lbl)
 
-        msg_lbl = QLabel(message, self)
-        msg_lbl.setProperty("role", "muted")
-        msg_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        msg_lbl.setWordWrap(True)
-        layout.addWidget(msg_lbl)
+        self._msg_lbl = QLabel(message, self)
+        self._msg_lbl.setProperty("role", "muted")
+        self._msg_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._msg_lbl.setWordWrap(True)
+        layout.addWidget(self._msg_lbl)
 
+        self._action_btn: Optional[ModernButton] = None
         if action_text and on_action:
-            action_btn = ModernButton(action_text, variant="primary", parent=self)
-            action_btn.clicked.connect(on_action)
-            layout.addWidget(action_btn, alignment=Qt.AlignmentFlag.AlignCenter)
+            self._action_btn = ModernButton(action_text, variant="primary", parent=self)
+            self._action_btn.clicked.connect(on_action)
+            layout.addWidget(self._action_btn, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._theme_mgr.theme_changed.connect(self._refresh_icon)
         self._refresh_icon()
+
+    def set_content(self, title: str, message: str, action_text: Optional[str] = None) -> None:
+        self._title_lbl.setText(title)
+        self._msg_lbl.setText(message)
+        if action_text is not None and self._action_btn is not None:
+            self._action_btn.setText(action_text)
 
     def _refresh_icon(self, _theme: str = "") -> None:
         color = self._theme_mgr.tokens.text_muted
@@ -968,6 +975,10 @@ class AppSidebar(QFrame):
         return self._labels.get(key, key) if translated == t_key else translated
 
     def retranslate(self, _lang: str = "") -> None:
+        self._brand_title.setText(self._lang_mgr.tr_key("sidebar.brand_title"))
+        self._brand_sub.setText(self._lang_mgr.tr_key("sidebar.brand_sub"))
+        if self._host_label.text().startswith(("Host:", "Máy chủ:")):
+            self._host_label.setText(self._lang_mgr.tr_key("sidebar.host"))
         for sec_key, sec_lbl in self._section_labels:
             sec_lbl.setText(self._lang_mgr.tr_key(f"sidebar.section.{sec_key}"))
             sec_lbl.setVisible(not self._collapsed)
@@ -1025,3 +1036,108 @@ class AppSidebar(QFrame):
         for key, btn in self._buttons.items():
             color = t.primary if key == self._active_key else t.text_secondary
             btn.setIcon(get_icon(self._icon_for_key(key), color=color, size=18))
+
+
+class SegmentedNavBar(QFrame):
+    """Reusable theme-aware segmented navigation bar with SVG icons and optional badge text."""
+
+    current_changed = Signal(str)
+
+    def __init__(
+        self,
+        items: list[tuple[str, str, IconName, str]],
+        parent: Optional[QWidget] = None,
+    ):
+        """Initialize segmented navigation bar.
+
+        Args:
+            items: List of (key, label, icon_name, tooltip) tuples.
+        """
+        super().__init__(parent)
+        self.setObjectName("segmentedNav")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+
+        self._theme_mgr = get_theme_manager()
+        self._items_meta: dict[str, tuple[str, IconName, str]] = {}
+        self._badges: dict[str, str] = {}
+        self._buttons: dict[str, QPushButton] = {}
+        self._active_key: str = ""
+
+        from PySide6.QtWidgets import QButtonGroup
+        self._btn_group = QButtonGroup(self)
+        self._btn_group.setExclusive(True)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        for key, label, icon_name, tooltip in items:
+            self._items_meta[key] = (label, icon_name, tooltip)
+            self._badges[key] = ""
+
+            btn = QPushButton(f"  {label}", self)
+            btn.setObjectName("segmentedNavBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tooltip or label)
+            btn.setIconSize(QSize(16, 16))
+            btn.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(lambda checked=False, k=key: self._on_btn_clicked(k))
+            self._btn_group.addButton(btn)
+            self._buttons[key] = btn
+            layout.addWidget(btn)
+
+        self._theme_mgr.theme_changed.connect(self._refresh_icons)
+        if items:
+            self.set_current(items[0][0], emit_signal=False)
+        else:
+            self._refresh_icons()
+
+    @property
+    def current_key(self) -> str:
+        return self._active_key
+
+    def button(self, key: str) -> Optional[QPushButton]:
+        return self._buttons.get(key)
+
+    def _format_label(self, key: str) -> str:
+        label, _icon, _tip = self._items_meta[key]
+        badge = self._badges.get(key, "").strip()
+        return f"  {label}  ({badge})" if badge else f"  {label}"
+
+    def set_item_text(self, key: str, label: str, tooltip: Optional[str] = None) -> None:
+        if key not in self._items_meta:
+            return
+        _old_lbl, icon_name, old_tip = self._items_meta[key]
+        new_tip = tooltip if tooltip is not None else old_tip
+        self._items_meta[key] = (label, icon_name, new_tip)
+        btn = self._buttons[key]
+        btn.setText(self._format_label(key))
+        btn.setToolTip(new_tip or label)
+
+    def set_badge(self, key: str, badge_text: str = "") -> None:
+        if key not in self._buttons:
+            return
+        self._badges[key] = badge_text.strip()
+        self._buttons[key].setText(self._format_label(key))
+
+    def set_current(self, key: str, emit_signal: bool = True) -> None:
+        if key not in self._buttons:
+            return
+        changed = key != self._active_key
+        self._active_key = key
+        btn = self._buttons[key]
+        btn.setChecked(True)
+        self._refresh_icons()
+        if emit_signal and changed:
+            self.current_changed.emit(key)
+
+    def _on_btn_clicked(self, key: str) -> None:
+        self.set_current(key, emit_signal=True)
+
+    def _refresh_icons(self, _theme: str = "") -> None:
+        t = self._theme_mgr.tokens
+        for key, btn in self._buttons.items():
+            _lbl, icon_name, _tip = self._items_meta[key]
+            color = t.primary if key == self._active_key else t.text_secondary
+            btn.setIcon(get_icon(icon_name, color=color, size=16))

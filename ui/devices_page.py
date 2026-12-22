@@ -27,6 +27,7 @@ from ui.components import (
     COLOR_ONLINE, COLOR_OFFLINE, COLOR_WARNING, COLOR_CYAN
 )
 from ui.dialogs.device_details_dialog import DeviceDetailsDialog
+from ui.themes import get_theme_manager
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ class DevicesPage(QWidget):
     """Enterprise device scanner and management page."""
 
     show_toast = Signal(str, str)
+    device_blocked = Signal(str)
 
     def __init__(self, device_service: DeviceService, db: Optional[DatabaseManager] = None, parent=None):
         super().__init__(parent)
@@ -47,6 +49,10 @@ class DevicesPage(QWidget):
         self._is_scanning = False
         self._seen_device_ids: set[int] = set()
         self._gateway_ips: set[str] = set()
+        self._current_actor_name: str = ""
+        self._current_actor_id: Optional[int] = None
+        self._can_manage_devices: bool = False
+        self._can_allocate_resources: bool = False
 
         self._setup_ui()
         self._connect_signals()
@@ -146,10 +152,10 @@ class DevicesPage(QWidget):
         self._stop_btn.clicked.connect(self._stop_scan)
         ctrl_row.addWidget(self._stop_btn)
 
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setCursor(Qt.PointingHandCursor)
-        refresh_btn.clicked.connect(self._load_devices)
-        ctrl_row.addWidget(refresh_btn)
+        self._refresh_btn = QPushButton("Refresh")
+        self._refresh_btn.setCursor(Qt.PointingHandCursor)
+        self._refresh_btn.clicked.connect(self._load_devices)
+        ctrl_row.addWidget(self._refresh_btn)
 
         controls_layout.addLayout(ctrl_row)
 
@@ -188,24 +194,33 @@ class DevicesPage(QWidget):
         self._search_input.text_changed.connect(self._filter_table)
         filter_row.addWidget(self._search_input, 1)
 
-        status_lbl = QLabel("Filter:")
-        status_lbl.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 600;")
-        filter_row.addWidget(status_lbl)
+        self._filter_lbl = QLabel("Filter:")
+        self._filter_lbl.setProperty("role", "muted")
+        self._filter_lbl.setStyleSheet("font-size: 12px; font-weight: 600;")
+        filter_row.addWidget(self._filter_lbl)
 
         self._status_filter = QComboBox()
-        self._status_filter.addItems(["All Statuses", "Online Only", "Stale Only", "Offline Only"])
+        for label_key, data_val in (
+            ("devices.status_all", "all"),
+            ("devices.status_online", "online"),
+            ("devices.status_stale", "stale"),
+            ("devices.status_offline", "offline"),
+        ):
+            self._status_filter.addItem(label_key, data_val)
         self._status_filter.currentIndexChanged.connect(self._filter_table)
         filter_row.addWidget(self._status_filter)
 
         self._version_filter = QComboBox()
-        self._version_filter.addItems(["All Versions", "IPv4", "IPv6"])
+        self._version_filter.addItem("All Versions", "all")
+        self._version_filter.addItem("IPv4", "IPv4")
+        self._version_filter.addItem("IPv6", "IPv6")
         self._version_filter.currentIndexChanged.connect(self._filter_table)
         filter_row.addWidget(self._version_filter)
 
         self._type_filter = QComboBox()
-        self._type_filter.addItem("All Types")
+        self._type_filter.addItem("All Types", "all")
         for dt in DeviceType:
-            self._type_filter.addItem(dt.value)
+            self._type_filter.addItem(dt.value, dt.value)
         self._type_filter.currentIndexChanged.connect(self._filter_table)
         filter_row.addWidget(self._type_filter)
 
@@ -217,12 +232,16 @@ class DevicesPage(QWidget):
         self._alloc_btn = QPushButton("Allocate Resources")
         self._alloc_btn.setProperty("variant", "primary")
         self._alloc_btn.setCursor(Qt.PointingHandCursor)
+        self._alloc_btn.setVisible(False)
+        self._alloc_btn.setEnabled(False)
         self._alloc_btn.clicked.connect(lambda: self._open_selected_device_details(initial_tab=5))
         filter_row.addWidget(self._alloc_btn)
 
         self._block_btn = QPushButton("Block / Unblock")
         self._block_btn.setProperty("variant", "danger")
         self._block_btn.setCursor(Qt.PointingHandCursor)
+        self._block_btn.setVisible(False)
+        self._block_btn.setEnabled(False)
         self._block_btn.clicked.connect(self._toggle_block_selected_device)
         filter_row.addWidget(self._block_btn)
 
@@ -358,8 +377,12 @@ class DevicesPage(QWidget):
             if not validate_ip_or_hostname(target):
                 self.show_toast.emit("Enter a valid IPv4, IPv6, or hostname", "error")
                 return
+            # Do not discard an explicit IP address just because the dropdown filter differs
+            from network.network_utils import parse_ip_address
+            parsed_target = parse_ip_address(target)
+            effective_ver = "all" if parsed_target else ip_ver_mode
             self._scanner.configure(
-                target=target, ip_version_mode=ip_ver_mode,
+                target=target, ip_version_mode=effective_ver,
                 timeout=timeout, thread_count=thread_count
             )
 
@@ -375,7 +398,8 @@ class DevicesPage(QWidget):
                     for gw in gws
                     if isinstance(gw, dict) and gw.get("gateway")
                 }
-        except Exception:
+        except Exception as e:
+            logger.debug("Failed to read default gateways: %s", e)
             self._gateway_ips = set()
         self._scan_btn.setEnabled(False)
         self._stop_btn.setEnabled(True)
@@ -391,10 +415,13 @@ class DevicesPage(QWidget):
         """Stop the running scan."""
         if self._is_scanning:
             self._scanner.stop()
-            self._status_label.setText("Stopping scan worker threads...")
+            self._status_label.setText(self._lang_mgr.tr_key("devices.stopping"))
 
     def _on_observation_found(self, observation) -> None:
-        """Handle a DiscoveryObservation via DeviceDiscoveryService."""
+        """Handle a DiscoveryObservation via DeviceDiscoveryService (connected/reachable devices only)."""
+        obs_status = str(getattr(observation, "observation_status", "") or "").upper()
+        if obs_status in ("UNREACHABLE", "OFFLINE"):
+            return
         if self._discovery_service is not None:
             is_gw = normalize_ip_address(observation.ip_address) in self._gateway_ips
             device, _ = self._discovery_service.process_observation(observation, is_gateway=is_gw)
@@ -409,6 +436,7 @@ class DevicesPage(QWidget):
 
     def _on_scan_progress(self, current: int, total: int) -> None:
         """Update progress bar."""
+        self._progress.setVisible(True)
         self._progress.setMaximum(total)
         self._progress.setValue(current)
         pct = (current / total * 100) if total > 0 else 0
@@ -419,12 +447,14 @@ class DevicesPage(QWidget):
         self._is_scanning = False
         self._scan_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
-        self._progress_box.setVisible(False)
+        self._progress.setVisible(False)
+        self._progress_pct_lbl.setText("")
+        self._progress_box.setVisible(True)
         if self._discovery_service is not None:
             self._discovery_service.finalize_scan(self._seen_device_ids)
         self._load_devices()
         self._status_label.setText(
-            f"Scan complete. Discovered {len(devices)} active host(s) on network."
+            self._lang_mgr.tr_key("devices.scan_complete", count=len(devices))
         )
 
     def _on_scan_error(self, error: str) -> None:
@@ -432,10 +462,13 @@ class DevicesPage(QWidget):
         self._is_scanning = False
         self._scan_btn.setEnabled(True)
         self._stop_btn.setEnabled(False)
-        self._progress_box.setVisible(False)
+        self._progress.setVisible(False)
+        self._progress_pct_lbl.setText("")
+        self._progress_box.setVisible(True)
         if self._discovery_service is not None:
             self._discovery_service.change_service.record_discovery_failure(error)
-        self._status_label.setText(f"Error: {error}")
+        self._load_devices()
+        self._status_label.setText(self._lang_mgr.tr_key("devices.scan_error", error=error))
         self.show_toast.emit(error, "error")
 
     def _on_scan_status(self, status: str) -> None:
@@ -460,11 +493,13 @@ class DevicesPage(QWidget):
         badge = StatusBadge(status_label)
         self._table.setCellWidget(row, 0, badge)
 
-        # 1. IP Address (monospace + cyan)
+        t = get_theme_manager().tokens
+
+        # 1. IP Address (monospace + info)
         ip_item = QTableWidgetItem(device.ip_address)
         ip_item.setData(Qt.UserRole, getattr(device, 'id', None))
         ip_item.setFont(QFont("Consolas", 11))
-        ip_item.setForeground(QBrush(QColor("#38bdf8")))
+        ip_item.setForeground(QBrush(QColor(t.info)))
         self._table.setItem(row, 1, ip_item)
 
         # 2. IP Version
@@ -472,34 +507,34 @@ class DevicesPage(QWidget):
         ver_item = QTableWidgetItem(f"IPv{ip_ver}")
         ver_item.setTextAlignment(Qt.AlignCenter)
         ver_item.setFont(QFont("Consolas", 10, QFont.Bold))
-        ver_item.setForeground(QBrush(QColor("#a855f7" if ip_ver == 6 else "#0ea5e9")))
+        ver_item.setForeground(QBrush(QColor(t.primary if ip_ver == 6 else t.info)))
         self._table.setItem(row, 2, ver_item)
 
         # 3. Hostname
         hostname_item = QTableWidgetItem(device.display_name or device.hostname or "N/A")
-        hostname_item.setForeground(QBrush(QColor("#f1f5f9")))
+        hostname_item.setForeground(QBrush(QColor(t.text_primary)))
         self._table.setItem(row, 3, hostname_item)
 
         # 4. Device Type
         type_item = QTableWidgetItem(getattr(device, 'device_type', '') or DeviceType.UNKNOWN.value)
-        type_item.setForeground(QBrush(QColor("#cbd5e1")))
+        type_item.setForeground(QBrush(QColor(t.text_secondary)))
         self._table.setItem(row, 4, type_item)
 
         # 5. MAC Address (monospace + muted)
         mac_item = QTableWidgetItem(device.mac_address or "N/A")
         mac_item.setFont(QFont("Consolas", 11))
-        mac_item.setForeground(QBrush(QColor("#94a3b8")))
+        mac_item.setForeground(QBrush(QColor(t.text_secondary)))
         self._table.setItem(row, 5, mac_item)
 
         # 6. Vendor
         vendor_item = QTableWidgetItem(getattr(device, 'vendor', '') or "Unknown")
-        vendor_item.setForeground(QBrush(QColor("#94a3b8")))
+        vendor_item.setForeground(QBrush(QColor(t.text_secondary)))
         self._table.setItem(row, 6, vendor_item)
 
         # 7. Discovery Method
         method = getattr(device, 'last_discovery_method', '') or getattr(device, 'discovery_method', '') or "ICMP"
         method_item = QTableWidgetItem(method)
-        method_item.setForeground(QBrush(QColor("#cbd5e1")))
+        method_item.setForeground(QBrush(QColor(t.text_secondary)))
         self._table.setItem(row, 7, method_item)
 
         # 8. Latency / Ping
@@ -511,20 +546,20 @@ class DevicesPage(QWidget):
             rt = float(device.response_time) if device.response_time else None
             if rt is not None:
                 if rt < 50:
-                    ping_item.setForeground(QBrush(QColor("#10b981")))
+                    ping_item.setForeground(QBrush(QColor(t.success)))
                 elif rt < 150:
-                    ping_item.setForeground(QBrush(QColor("#f59e0b")))
+                    ping_item.setForeground(QBrush(QColor(t.warning)))
                 else:
-                    ping_item.setForeground(QBrush(QColor("#ef4444")))
+                    ping_item.setForeground(QBrush(QColor(t.danger)))
             else:
-                ping_item.setForeground(QBrush(QColor("#64748b")))
+                ping_item.setForeground(QBrush(QColor(t.text_muted)))
         except (TypeError, ValueError):
-            ping_item.setForeground(QBrush(QColor("#64748b")))
+            ping_item.setForeground(QBrush(QColor(t.text_muted)))
         self._table.setItem(row, 8, ping_item)
 
         # 9. Last Seen
         last_seen_item = QTableWidgetItem(device.last_seen or "—")
-        last_seen_item.setForeground(QBrush(QColor("#64748b")))
+        last_seen_item.setForeground(QBrush(QColor(t.text_muted)))
         self._table.setItem(row, 9, last_seen_item)
 
     def _load_devices(self) -> None:
@@ -533,21 +568,66 @@ class DevicesPage(QWidget):
         devices = self._device_service.get_all_devices()
         if not devices:
             self._view_stack.setCurrentWidget(self._empty_state)
-            self._status_label.setText("0 devices discovered")
+            self._status_label.setText(self._lang_mgr.tr_key("devices.count_zero"))
             return
 
         self._view_stack.setCurrentWidget(self._table)
         for device in devices:
             self._add_device_to_table(device)
-        self._status_label.setText(f"{len(devices)} device(s) recorded in network cache")
+        self._status_label.setText(self._lang_mgr.tr_key("devices.count_fmt", count=len(devices)))
+
+    def set_current_user(self, member) -> None:
+        """Apply RBAC visibility and actor identity for device management & allocation controls."""
+        if member is None:
+            self._current_actor_name = ""
+            self._current_actor_id = None
+            self._can_manage_devices = False
+            self._can_allocate_resources = False
+        else:
+            self._current_actor_name = str(getattr(member, "username", "") or "")
+            self._current_actor_id = getattr(member, "id", None)
+            is_admin = getattr(member, "role_id", 2) == 1
+            if is_admin:
+                self._can_manage_devices = True
+                self._can_allocate_resources = True
+            elif self._db is not None and self._current_actor_id is not None:
+                from services.permission_service import PermissionService
+                ps = PermissionService(self._db)
+                self._can_manage_devices = ps.check_permission(
+                    self._current_actor_id, "device.manage", audit_denied=False
+                )[0]
+                self._can_allocate_resources = (
+                    ps.check_permission(
+                        self._current_actor_id, "admin.resource.manage", audit_denied=False
+                    )[0]
+                    or ps.check_permission(
+                        self._current_actor_id, "resource.configure", audit_denied=False
+                    )[0]
+                )
+            else:
+                self._can_manage_devices = False
+                self._can_allocate_resources = False
+
+        if hasattr(self, "_alloc_btn"):
+            self._alloc_btn.setVisible(self._can_allocate_resources)
+            self._alloc_btn.setEnabled(self._can_allocate_resources)
+        if hasattr(self, "_block_btn"):
+            self._block_btn.setVisible(self._can_manage_devices)
+            self._block_btn.setEnabled(self._can_manage_devices)
 
     def _open_selected_device_details(self, initial_tab: int = 0) -> None:
         """Open DeviceDetailsDialog for the currently selected table row."""
         if not self._db or not self._device_repo:
             return
+        if int(initial_tab) == 5 and not self._can_allocate_resources:
+            self.show_toast.emit(
+                self._lang_mgr.tr_key("devices.deny_allocate"),
+                "error",
+            )
+            return
         row = self._table.currentRow()
         if row < 0:
-            self.show_toast.emit("Select a device row first.", "warning")
+            self.show_toast.emit(self._lang_mgr.tr_key("devices.select_row_warn"), "warning")
             return
         ip_item = self._table.item(row, 1)
         if not ip_item:
@@ -556,7 +636,16 @@ class DevicesPage(QWidget):
         device = self._device_repo.get_by_id(dev_id) if dev_id is not None else self._device_repo.get_by_ip(ip_item.text())
         if device is None:
             return
-        dlg = DeviceDetailsDialog(device, self._db, initial_tab=int(initial_tab), parent=self)
+        dlg = DeviceDetailsDialog(
+            device,
+            self._db,
+            can_edit=self._can_manage_devices,
+            can_allocate=self._can_allocate_resources,
+            initial_tab=int(initial_tab),
+            actor_name=self._current_actor_name,
+            actor_member_id=self._current_actor_id,
+            parent=self,
+        )
         dlg.exec()
         self._load_devices()
 
@@ -564,9 +653,15 @@ class DevicesPage(QWidget):
         """Block or unblock the selected device IP at application service level."""
         if not self._db:
             return
+        if not self._can_manage_devices:
+            self.show_toast.emit(
+                self._lang_mgr.tr_key("devices.deny_manage"),
+                "error",
+            )
+            return
         row = self._table.currentRow()
         if row < 0:
-            self.show_toast.emit("Select a device row first.", "warning")
+            self.show_toast.emit(self._lang_mgr.tr_key("devices.select_row_warn"), "warning")
             return
         ip_item = self._table.item(row, 1)
         if not ip_item:
@@ -582,58 +677,68 @@ class DevicesPage(QWidget):
             self._block_service = BlockManagementService(self._db)
 
         currently_blocked = self._block_service.is_device_blocked(ip_addr)
-        action_word = "Unblock" if currently_blocked else "Block"
+        tr_k = self._lang_mgr.tr_key
+        if currently_blocked:
+            dlg_title = tr_k("devices.unblock_title")
+            dlg_msg = tr_k("devices.unblock_msg", ip=ip_addr)
+            action_word = tr_k("devices.unblock_action")
+        else:
+            dlg_title = tr_k("devices.block_title")
+            dlg_msg = tr_k("devices.block_msg", ip=ip_addr)
+            action_word = tr_k("devices.block_action")
         dlg = ConfirmationDialog(
-            f"{action_word} Device",
-            f"{action_word} device {ip_addr} from LAN Chat and File Transfer services?",
+            dlg_title,
+            dlg_msg,
             confirm_label=action_word,
             danger=not currently_blocked,
             parent=self,
         )
         if dlg.exec():
             if currently_blocked:
-                ok, msg = self._block_service.unblock_device("admin", ip_addr)
+                ok, msg = self._block_service.unblock_device(self._current_actor_name, ip_addr)
             else:
                 ok, msg = self._block_service.block_device(
-                    "admin", ip_addr, mac_address=mac_addr, device_id=dev_id
+                    self._current_actor_name, ip_addr, mac_address=mac_addr, device_id=dev_id
                 )
             self.show_toast.emit(msg, "success" if ok else "error")
             if ok:
+                if not currently_blocked:
+                    self.device_blocked.emit(ip_addr)
                 self._load_devices()
 
     def _filter_table(self, query: str = "") -> None:
         """Filter table rows based on search, status filter, IP version, and device type."""
         search = self._search_input.text().lower()
-        status_filter = self._status_filter.currentText()
-        ver_filter = self._version_filter.currentText()
-        type_filter = self._type_filter.currentText()
+        status_code = self._status_filter.currentData() or "all"
+        ver_code = self._version_filter.currentData() or "all"
+        type_code = self._type_filter.currentData() or "all"
 
         for row in range(self._table.rowCount()):
             show = True
 
             # Status filter
-            if status_filter != "All Statuses":
+            if status_code != "all":
                 widget = self._table.cellWidget(row, 0)
                 badge_text = widget._label.text() if widget and hasattr(widget, '_label') else ""
-                if status_filter == "Online Only" and badge_text not in ("ONLINE", "REACHABLE", "OBSERVED"):
+                if status_code == "online" and badge_text not in ("ONLINE", "REACHABLE", "OBSERVED"):
                     show = False
-                elif status_filter == "Stale Only" and "STALE" not in badge_text:
+                elif status_code == "stale" and "STALE" not in badge_text:
                     show = False
-                elif status_filter == "Offline Only" and badge_text not in ("OFFLINE", "UNREACHABLE"):
+                elif status_code == "offline" and badge_text not in ("OFFLINE", "UNREACHABLE"):
                     show = False
 
             # IP Version filter
-            if show and ver_filter != "All Versions":
+            if show and ver_code != "all":
                 ver_item = self._table.item(row, 2)
                 ver_text = ver_item.text() if ver_item else ""
-                if ver_text != ver_filter:
+                if ver_text != ver_code:
                     show = False
 
             # Device Type filter
-            if show and type_filter != "All Types":
+            if show and type_code != "all":
                 type_item = self._table.item(row, 4)
                 type_text = type_item.text() if type_item else ""
-                if type_text != type_filter:
+                if type_text != type_code:
                     show = False
 
             # Text search
@@ -655,12 +760,70 @@ class DevicesPage(QWidget):
         tr_k = self._lang_mgr.tr_key
         self._page_header.set_text(tr_k("devices.title"), tr_k("devices.subtitle"))
         self._mode_lbl.setText(tr_k("devices.scan_target"))
+        for idx, key in enumerate((
+            "devices.mode_auto",
+            "devices.mode_cidr",
+            "devices.mode_range",
+            "devices.mode_ndp",
+            "devices.mode_single",
+        )):
+            if idx < self._scan_mode.count():
+                self._scan_mode.setItemText(idx, tr_k(key))
+        for idx, key in enumerate((
+            "devices.ver_all_dual",
+            "devices.ver_ipv4_only",
+            "devices.ver_ipv6_only",
+        )):
+            if idx < self._scan_ip_ver.count():
+                self._scan_ip_ver.setItemText(idx, tr_k(key))
+        self._subnet_input.setPlaceholderText(tr_k("devices.ph_subnet"))
+        self._start_ip.setPlaceholderText(tr_k("devices.ph_start_ip"))
+        self._end_ip.setPlaceholderText(tr_k("devices.ph_end_ip"))
+        self._target_input.setPlaceholderText(tr_k("devices.ph_target"))
+        self._search_input._input.setPlaceholderText(tr_k("devices.ph_search"))
         self._scan_btn.setText(tr_k("devices.start_scan"))
         self._stop_btn.setText(tr_k("devices.stop"))
+        if hasattr(self, "_refresh_btn"):
+            self._refresh_btn.setText(tr_k("devices.refresh"))
+        if not self._is_scanning and self._table.rowCount() == 0:
+            self._status_label.setText(tr_k("devices.ready"))
+        if hasattr(self, "_filter_lbl"):
+            self._filter_lbl.setText(tr_k("devices.filter_label"))
+        for idx, key in enumerate((
+            "devices.status_all",
+            "devices.status_online",
+            "devices.status_stale",
+            "devices.status_offline",
+        )):
+            if idx < self._status_filter.count():
+                self._status_filter.setItemText(idx, tr_k(key))
+        if self._version_filter.count() > 0:
+            self._version_filter.setItemText(0, tr_k("devices.ver_all"))
+        if self._type_filter.count() > 0:
+            self._type_filter.setItemText(0, tr_k("devices.type_all"))
+        self._details_btn.setText(tr_k("devices.inspect"))
         if hasattr(self, "_alloc_btn"):
             self._alloc_btn.setText(tr_k("devices.allocate"))
         if hasattr(self, "_block_btn"):
             self._block_btn.setText(tr_k("devices.block"))
+        self._table.setHorizontalHeaderLabels([
+            tr_k("devices.col_status"),
+            tr_k("devices.col_ip"),
+            tr_k("devices.col_ver"),
+            tr_k("devices.col_hostname"),
+            tr_k("devices.col_type"),
+            tr_k("devices.col_mac"),
+            tr_k("devices.col_vendor"),
+            tr_k("devices.col_discovery"),
+            tr_k("devices.col_latency"),
+            tr_k("devices.col_last_seen"),
+        ])
+        if hasattr(self, "_empty_state"):
+            self._empty_state.set_content(
+                tr_k("devices.empty_title"),
+                tr_k("devices.empty_msg"),
+                tr_k("devices.empty_action"),
+            )
 
     def refresh(self) -> None:
         """Refresh the page data."""

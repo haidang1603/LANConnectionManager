@@ -69,7 +69,8 @@ class MainWindow(QMainWindow):
         if self._current_member is None:
             try:
                 self._current_member = self.member_service.get_member_by_username("admin")
-            except Exception:
+            except Exception as exc:
+                logger.debug("Failed to resolve default admin member: %s", exc)
                 self._current_member = None
         self._session_token = session_token
 
@@ -81,8 +82,8 @@ class MainWindow(QMainWindow):
         saved_lang = None
         try:
             saved_lang = SettingsRepository(self.db).get("language", None)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to read saved language setting: %s", exc)
         self._lang_mgr = get_language_manager(saved_lang)
         self._current_page_key = "dashboard"
 
@@ -183,7 +184,8 @@ class MainWindow(QMainWindow):
                 )
             else:
                 status_bar.showMessage("  ●  Ready")
-        except Exception:
+        except Exception as exc:
+            logger.debug("Failed to read active interface for status bar: %s", exc)
             status_bar.showMessage("  ●  Ready")
 
         # Navigate to dashboard by default
@@ -223,6 +225,11 @@ class MainWindow(QMainWindow):
                 else None
             )
 
+        # Immediately kick active TCP/Chat sessions when a device is blocked
+        devices_page = self._pages.get('devices')
+        if devices_page and conn_page and hasattr(devices_page, 'device_blocked'):
+            devices_page.device_blocked.connect(conn_page.disconnect_blocked_device)
+
         # Connect dashboard quick action navigation
         dashboard_page = self._pages.get('dashboard')
         if dashboard_page and hasattr(dashboard_page, 'navigate_requested'):
@@ -233,8 +240,8 @@ class MainWindow(QMainWindow):
             if hasattr(page, 'show_toast') and getattr(page, 'show_toast') is not None:
                 try:
                     page.show_toast.connect(self._show_toast)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("Failed to connect show_toast signal on %s: %s", type(page).__name__, exc)
 
     def _on_quick_scan(self) -> None:
         """Navigate to Devices page and trigger a scan."""
@@ -294,8 +301,8 @@ class MainWindow(QMainWindow):
         from database.repository import SettingsRepository
         try:
             SettingsRepository(self.db).set("language", lang, "appearance")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to persist language setting: %s", exc)
 
     def _update_host_ip(self) -> None:
         """Update host IP display in sidebar."""
@@ -307,7 +314,8 @@ class MainWindow(QMainWindow):
                 )
             else:
                 self._host_ip_label.setText("  N/A")
-        except Exception:
+        except Exception as exc:
+            logger.debug("Failed to update host IP in sidebar: %s", exc)
             self._host_ip_label.setText("  N/A")
 
     def _apply_theme(self, theme: str) -> None:
@@ -324,8 +332,8 @@ class MainWindow(QMainWindow):
         try:
             settings_repo = SettingsRepository(self.db)
             settings_repo.set("theme", self._current_theme, "appearance")
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to persist theme setting: %s", exc)
 
         logger.info("Theme changed to %s", self._current_theme)
 
@@ -340,6 +348,9 @@ class MainWindow(QMainWindow):
         conn_page = self._pages.get("connections")
         if conn_page and hasattr(conn_page, "set_current_user"):
             conn_page.set_current_user(self._current_member)
+        devices_page = self._pages.get("devices")
+        if devices_page and hasattr(devices_page, "set_current_user"):
+            devices_page.set_current_user(self._current_member)
         if not is_admin and self._current_page_key == "admin":
             self._navigate("dashboard")
 
@@ -349,8 +360,8 @@ class MainWindow(QMainWindow):
         if self._session_token:
             try:
                 self.member_service.logout(self._session_token)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to close member session on logout: %s", exc)
             self._session_token = None
 
         dlg = LoginDialog(self.member_service, parent=self)

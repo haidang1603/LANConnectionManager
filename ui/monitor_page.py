@@ -24,14 +24,14 @@ logger = logging.getLogger(__name__)
 class TrafficChart(QWidget):
     """Custom widget that draws a real-time line chart using QPainter."""
 
-    def __init__(self, title: str = "Chart", color: str = "#0ea5e9", parent=None):
+    def __init__(self, title: str = "Chart", color: str = "", parent=None):
         super().__init__(parent)
         self.setMinimumHeight(220)
         self._title = title
-        self._color = QColor(color)
+        self._theme_mgr = get_theme_manager()
+        self._color = QColor(color or self._theme_mgr.tokens.info)
         self._data: deque = deque(maxlen=60)
         self._max_value = 1.0
-        self._theme_mgr = get_theme_manager()
         self._theme_mgr.theme_changed.connect(lambda _t: self.update())
 
     def add_point(self, value: float) -> None:
@@ -44,6 +44,10 @@ class TrafficChart(QWidget):
     def clear(self) -> None:
         """Clear all data."""
         self._data.clear()
+        self.update()
+
+    def set_title(self, title: str) -> None:
+        self._title = title
         self.update()
 
     def paintEvent(self, event) -> None:
@@ -221,9 +225,9 @@ class MonitorPage(QWidget):
         c_layout.addWidget(self._target_lbl)
 
         self._iface_combo = QComboBox()
-        self._iface_combo.addItem("All Interfaces")
+        self._iface_combo.addItem("All Interfaces", "all")
         for iface in TrafficMonitor.get_available_interfaces():
-            self._iface_combo.addItem(iface)
+            self._iface_combo.addItem(iface, iface)
         self._iface_combo.currentIndexChanged.connect(self._on_interface_changed)
         c_layout.addWidget(self._iface_combo)
 
@@ -254,11 +258,11 @@ class MonitorPage(QWidget):
         layout.addLayout(charts_layout)
 
         # Statistics Cards Grid
-        stats_header = SectionHeader(
+        self._stats_header = SectionHeader(
             "Interface Metrics & Cumulative Counters",
             "Totals measured since monitor daemon started"
         )
-        layout.addWidget(stats_header)
+        layout.addWidget(self._stats_header)
 
         stats_grid = QGridLayout()
         stats_grid.setSpacing(16)
@@ -317,19 +321,50 @@ class MonitorPage(QWidget):
         self.retranslate()
 
     def retranslate(self, _lang: str = "") -> None:
-        """Retranslate MonitorPage headings for active language."""
+        """Retranslate MonitorPage headings, cards, charts, and controls."""
         if not hasattr(self, "_lang_mgr"):
             return
         tr_k = self._lang_mgr.tr_key
         self._header.set_text(tr_k("monitor.title"), tr_k("monitor.subtitle"))
+        self._target_lbl.setText(tr_k("monitor.target_label"))
+        if self._iface_combo.count() > 0:
+            self._iface_combo.setItemText(0, tr_k("monitor.all_interfaces"))
+        self._pause_btn.setText(
+            tr_k("monitor.resume" if self._monitor.is_paused else "monitor.pause")
+        )
+        self._clear_btn.setText(tr_k("monitor.reset_history"))
+        self._download_chart.set_title(tr_k("monitor.chart_download"))
+        self._upload_chart.set_title(tr_k("monitor.chart_upload"))
+        self._stats_header.set_text(tr_k("monitor.metrics_title"), tr_k("monitor.metrics_sub"))
+        self._card_down_speed.set_title(tr_k("monitor.download_speed"))
+        self._card_down_speed.set_subtitle(tr_k("monitor.download_speed_sub"))
+        self._card_up_speed.set_title(tr_k("monitor.upload_speed"))
+        self._card_up_speed.set_subtitle(tr_k("monitor.upload_speed_sub"))
+        self._card_total_recv.set_title(tr_k("monitor.total_recv"))
+        self._card_total_recv.set_subtitle(tr_k("monitor.total_recv_sub"))
+        self._card_total_sent.set_title(tr_k("monitor.total_sent"))
+        self._card_total_sent.set_subtitle(tr_k("monitor.total_sent_sub"))
+        self._card_pkts_recv.set_title(tr_k("monitor.pkts_recv"))
+        self._card_pkts_recv.set_subtitle(tr_k("monitor.pkts_recv_sub"))
+        self._card_pkts_sent.set_title(tr_k("monitor.pkts_sent"))
+        self._card_pkts_sent.set_subtitle(tr_k("monitor.pkts_sent_sub"))
+        self._history_header.set_text(tr_k("monitor.history_title"), tr_k("monitor.history_sub"))
+        self._history_table.setHorizontalHeaderLabels([
+            tr_k("monitor.col_recorded"),
+            tr_k("monitor.col_iface"),
+            tr_k("monitor.col_down"),
+            tr_k("monitor.col_up"),
+            tr_k("monitor.col_rx"),
+            tr_k("monitor.col_tx"),
+        ])
 
     def _load_history_table(self) -> None:
         if not self._db or not hasattr(self, "_history_table"):
             return
         try:
             from database.repository import TrafficHistoryRepository
-            iface_sel = self._iface_combo.currentText()
-            iface_arg = None if iface_sel == "All Interfaces" else iface_sel
+            iface_data = self._iface_combo.currentData()
+            iface_arg = None if iface_data in (None, "all") else str(iface_data)
             rows = TrafficHistoryRepository(self._db).get_recent(limit=25, interface_name=iface_arg)
             self._history_table.setRowCount(len(rows))
             for idx, r in enumerate(rows):
@@ -339,8 +374,8 @@ class MonitorPage(QWidget):
                 self._history_table.setItem(idx, 3, QTableWidgetItem(format_speed(r.get("upload_bps", 0.0))))
                 self._history_table.setItem(idx, 4, QTableWidgetItem(format_bytes(r.get("bytes_recv", 0))))
                 self._history_table.setItem(idx, 5, QTableWidgetItem(format_bytes(r.get("bytes_sent", 0))))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to load traffic history table: %s", exc)
 
     def _update_stats(self, stats) -> None:
         """Update charts and labels with new traffic data, persisting periodic snapshots."""
@@ -358,8 +393,8 @@ class MonitorPage(QWidget):
         if self._db is not None and self._sample_tick % 10 == 0:
             try:
                 from database.repository import TrafficHistoryRepository
-                iface_sel = self._iface_combo.currentText()
-                iface_name = "All" if iface_sel == "All Interfaces" else iface_sel
+                iface_data = self._iface_combo.currentData()
+                iface_name = "All" if iface_data in (None, "all") else str(iface_data)
                 TrafficHistoryRepository(self._db).add(
                     interface_name=iface_name,
                     download_bps=stats.download_speed,
@@ -368,8 +403,8 @@ class MonitorPage(QWidget):
                     bytes_sent=stats.bytes_sent,
                 )
                 self._load_history_table()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to persist traffic history snapshot: %s", exc)
 
     def _on_interface_changed(self, index: int) -> None:
         """Handle interface selection change."""
@@ -383,10 +418,10 @@ class MonitorPage(QWidget):
         """Toggle pause/resume."""
         if self._monitor.is_paused:
             self._monitor.resume()
-            self._pause_btn.setText("Pause Stream")
+            self._pause_btn.setText(self._lang_mgr.tr_key("monitor.pause"))
         else:
             self._monitor.pause()
-            self._pause_btn.setText("Resume Stream")
+            self._pause_btn.setText(self._lang_mgr.tr_key("monitor.resume"))
 
     def _clear_data(self) -> None:
         """Clear chart data and persisted traffic history."""
@@ -397,19 +432,19 @@ class MonitorPage(QWidget):
             try:
                 from database.repository import TrafficHistoryRepository
                 TrafficHistoryRepository(self._db).clear()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Failed to clear traffic history: %s", exc)
         if hasattr(self, "_history_table"):
             self._history_table.setRowCount(0)
 
     def refresh(self) -> None:
         """Refresh interface list."""
-        current = self._iface_combo.currentText()
+        current = self._iface_combo.currentData()
         self._iface_combo.clear()
-        self._iface_combo.addItem("All Interfaces")
+        self._iface_combo.addItem(self._lang_mgr.tr_key("monitor.all_interfaces"), "all")
         for iface in TrafficMonitor.get_available_interfaces():
-            self._iface_combo.addItem(iface)
-        idx = self._iface_combo.findText(current)
+            self._iface_combo.addItem(iface, iface)
+        idx = self._iface_combo.findData(current)
         if idx >= 0:
             self._iface_combo.setCurrentIndex(idx)
 

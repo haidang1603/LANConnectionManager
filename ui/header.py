@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
@@ -9,6 +11,8 @@ from app.i18n import get_language_manager
 from network.network_utils import get_active_interface
 from ui.components import StatusBadge
 from ui.themes import IconName, get_icon, get_pixmap, get_theme_manager
+
+logger = logging.getLogger(__name__)
 
 
 class AppHeader(QFrame):
@@ -65,7 +69,7 @@ class AppHeader(QFrame):
         self._net_dot.setFixedSize(8, 8)
         net_layout.addWidget(self._net_dot)
 
-        self._net_info_label = QLabel("Detecting LAN...", self._net_pill)
+        self._net_info_label = QLabel(self._lang_mgr.tr_key("header.detecting"), self._net_pill)
         self._net_info_label.setObjectName("netInfoLabel")
         net_layout.addWidget(self._net_info_label)
 
@@ -137,19 +141,20 @@ class AppHeader(QFrame):
         self._user_name_lbl.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
         u_layout.addWidget(self._user_name_lbl)
 
+        self._user_role = user_role
         self._role_badge = StatusBadge(
-            user_role,
+            self._role_display(user_role),
             "ADMIN" if user_role.lower() == "administrator" else "MEMBER",
             parent=self._user_pill,
         )
         u_layout.addWidget(self._role_badge)
 
-        self._logout_btn = QPushButton("Sign Out", self._user_pill)
+        self._logout_btn = QPushButton(self._lang_mgr.tr_key("header.sign_out"), self._user_pill)
         self._logout_btn.setProperty("variant", "ghost")
         self._logout_btn.setFixedHeight(24)
         self._logout_btn.setStyleSheet("font-size: 11px; padding: 2px 8px;")
         self._logout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._logout_btn.setToolTip("Sign out or switch user account")
+        self._logout_btn.setToolTip(self._lang_mgr.tr_key("header.sign_out_tip"))
         self._logout_btn.clicked.connect(self.logout_clicked.emit)
         u_layout.addWidget(self._logout_btn)
 
@@ -164,6 +169,11 @@ class AppHeader(QFrame):
         self._lang_mgr.toggle_language()
         self.language_toggled.emit()
 
+    def _role_display(self, user_role: str) -> str:
+        if (user_role or "").lower() == "administrator":
+            return self._lang_mgr.tr_key("header.role_admin")
+        return self._lang_mgr.tr_key("header.role_member")
+
     def retranslate(self, _lang: str = "") -> None:
         """Update header button labels and tooltips for active language."""
         self._scan_btn.setText(self._lang_mgr.tr_key("header.quick_scan"))
@@ -174,17 +184,25 @@ class AppHeader(QFrame):
         self._theme_btn.setToolTip(self._lang_mgr.tr_key("header.theme_tip"))
         self._lang_btn.setText(self._lang_mgr.current_language.upper())
         self._lang_btn.setToolTip(self._lang_mgr.tr_key("header.lang_tip"))
+        self._logout_btn.setText(self._lang_mgr.tr_key("header.sign_out"))
+        self._logout_btn.setToolTip(self._lang_mgr.tr_key("header.sign_out_tip"))
+        badge_type = "ADMIN" if (self._user_role or "").lower() == "administrator" else "MEMBER"
+        self._role_badge.set_status(self._role_display(self._user_role), badge_type)
+        if not self._net_online:
+            self.update_network_info()
 
     def set_user(self, username: str, user_role: str = "Member") -> None:
         """Update active signed-in username and role badge."""
+        self._user_role = user_role or "Member"
         self._user_name_lbl.setText(username or "guest")
-        badge_type = "ADMIN" if (user_role or "").lower() == "administrator" else "MEMBER"
-        self._role_badge.set_status(user_role or "Member", badge_type)
+        badge_type = "ADMIN" if self._user_role.lower() == "administrator" else "MEMBER"
+        self._role_badge.set_status(self._role_display(self._user_role), badge_type)
 
-    def set_title(self, title: str, breadcrumb: str = "LAN COMMAND CONSOLE") -> None:
+    def set_title(self, title: str, breadcrumb: str = "") -> None:
         """Update displayed title and category breadcrumb."""
         self._page_title_label.setText(title)
-        self._breadcrumb_label.setText(breadcrumb.upper())
+        crumb = breadcrumb or self._lang_mgr.tr_key("header.default_crumb")
+        self._breadcrumb_label.setText(crumb.upper())
 
     def set_unread_alerts(self, count: int) -> None:
         """Update unread alert count indicator."""
@@ -204,10 +222,11 @@ class AppHeader(QFrame):
                 self._net_info_label.setText(f"{name}  |  {ip}/{netmask}")
                 self._net_online = True
             else:
-                self._net_info_label.setText("No Active LAN")
+                self._net_info_label.setText(self._lang_mgr.tr_key("header.no_lan"))
                 self._net_online = False
-        except Exception:
-            self._net_info_label.setText("LAN Offline")
+        except Exception as exc:
+            logger.debug("Failed to detect active interface for header: %s", exc)
+            self._net_info_label.setText(self._lang_mgr.tr_key("header.lan_offline"))
             self._net_online = False
         self._update_net_dot()
 

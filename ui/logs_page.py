@@ -17,7 +17,7 @@ from utils.logger import memory_handler
 from ui.components import (
     StatusBadge, SearchBar, DataTable, EmptyStateWidget, SectionHeader, ConfirmDialog
 )
-from ui.themes import IconName
+from ui.themes import IconName, get_theme_manager
 
 logger = logging.getLogger(__name__)
 
@@ -72,12 +72,14 @@ class LogsPage(QWidget):
         c_layout.addWidget(self._lvl_lbl)
 
         self._level_filter = QComboBox()
-        self._level_filter.addItems(["ALL LEVELS", "DEBUG", "INFO", "WARNING", "ERROR"])
+        self._level_filter.addItem("ALL LEVELS", "ALL")
+        for lvl in ("DEBUG", "INFO", "WARNING", "ERROR"):
+            self._level_filter.addItem(lvl, lvl)
         self._level_filter.currentIndexChanged.connect(self._load_logs)
         c_layout.addWidget(self._level_filter)
 
         self._module_filter = QComboBox()
-        self._module_filter.addItem("All Users / Modules")
+        self._module_filter.addItem("All Users / Modules", "ALL")
         self._module_filter.currentIndexChanged.connect(self._load_logs)
         c_layout.addWidget(self._module_filter)
 
@@ -157,28 +159,28 @@ class LogsPage(QWidget):
         if log_repo is None or not hasattr(log_repo, "get_modules"):
             return
         try:
-            current = self._module_filter.currentText()
+            current = self._module_filter.currentData()
             modules = log_repo.get_modules()
             self._module_filter.blockSignals(True)
             self._module_filter.clear()
-            self._module_filter.addItem("All Users / Modules")
+            self._module_filter.addItem(self._lang_mgr.tr_key("logs.all_modules"), "ALL")
             for mod in modules:
-                self._module_filter.addItem(mod)
-            idx = self._module_filter.findText(current)
+                self._module_filter.addItem(mod, mod)
+            idx = self._module_filter.findData(current)
             if idx >= 0:
                 self._module_filter.setCurrentIndex(idx)
             self._module_filter.blockSignals(False)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug("LogsPage module filter load error: %s", e)
 
     def _load_logs(self) -> None:
         """Load logs from database (with module/date filters) and memory handler."""
         self._refresh_module_filter()
-        raw_level = self._level_filter.currentText()
-        level = None if "ALL" in raw_level else raw_level
+        lvl_code = self._level_filter.currentData() or "ALL"
+        level = None if lvl_code == "ALL" else str(lvl_code)
 
-        mod_sel = self._module_filter.currentText() if hasattr(self, "_module_filter") else "All Users / Modules"
-        mod_arg = None if mod_sel.startswith("All") else mod_sel
+        mod_data = self._module_filter.currentData() if hasattr(self, "_module_filter") else "ALL"
+        mod_arg = None if mod_data in (None, "ALL") else str(mod_data)
         use_date = hasattr(self, "_date_filter_chk") and self._date_filter_chk.isChecked()
         start_d = self._date_from.date().toString("yyyy-MM-dd") if use_date else None
         end_d = self._date_to.date().toString("yyyy-MM-dd") if use_date else None
@@ -208,10 +210,26 @@ class LogsPage(QWidget):
         tr_k = self._lang_mgr.tr_key
         self._page_header.set_text(tr_k("logs.title"), tr_k("logs.subtitle"))
         self._lvl_lbl.setText(tr_k("logs.level"))
+        if self._level_filter.count() > 0:
+            self._level_filter.setItemText(0, tr_k("logs.all_levels"))
+        if self._module_filter.count() > 0:
+            self._module_filter.setItemText(0, tr_k("logs.all_modules"))
+        self._date_filter_chk.setText(tr_k("logs.date_filter"))
         self._refresh_btn.setText(tr_k("logs.refresh"))
         self._export_btn.setText(tr_k("logs.export"))
         self._clear_btn.setText(tr_k("logs.clear"))
         self._search_input._input.setPlaceholderText(tr_k("logs.search_placeholder"))
+        self._table.setHorizontalHeaderLabels([
+            tr_k("logs.col_ts"),
+            tr_k("logs.col_sev"),
+            tr_k("logs.col_src"),
+            tr_k("logs.col_msg"),
+        ])
+        self._empty_state.set_content(tr_k("logs.empty_title"), tr_k("logs.empty_msg"))
+        if self._table.rowCount() == 0:
+            self._count_label.setText(tr_k("logs.count_zero"))
+        else:
+            self._filter_logs()
 
     def _incremental_load(self) -> None:
         """Lightweight check: only re-populate if record count changed."""
@@ -224,13 +242,14 @@ class LogsPage(QWidget):
         self._table.setRowCount(0)
         if not records:
             self._view_stack.setCurrentWidget(self._empty_state)
-            self._count_label.setText("0 entries recorded")
+            self._count_label.setText(self._lang_mgr.tr_key("logs.count_zero"))
             return
 
         self._view_stack.setCurrentWidget(self._table)
         self._table.setRowCount(len(records))
 
         mono_font = QFont("Consolas", 10)
+        tokens = get_theme_manager().tokens
 
         for i, rec in enumerate(records):
             ts = rec.get('timestamp', '') if isinstance(rec, dict) else getattr(rec, 'timestamp', '')
@@ -241,7 +260,7 @@ class LogsPage(QWidget):
             # Timestamp
             t_item = QTableWidgetItem(str(ts))
             t_item.setFont(mono_font)
-            t_item.setForeground(QBrush(QColor("#94a3b8")))
+            t_item.setForeground(QBrush(QColor(tokens.text_secondary)))
             self._table.setItem(i, 0, t_item)
 
             # Severity badge
@@ -251,15 +270,15 @@ class LogsPage(QWidget):
             # Source / Logger
             s_item = QTableWidgetItem(str(src))
             s_item.setFont(mono_font)
-            s_item.setForeground(QBrush(QColor("#38bdf8")))
+            s_item.setForeground(QBrush(QColor(tokens.info)))
             self._table.setItem(i, 2, s_item)
 
             # Message
             m_item = QTableWidgetItem(str(msg))
-            m_item.setForeground(QBrush(QColor("#e2e8f0")))
+            m_item.setForeground(QBrush(QColor(tokens.text_primary)))
             self._table.setItem(i, 3, m_item)
 
-        self._count_label.setText(f"{len(records)} entries loaded")
+        self._count_label.setText(self._lang_mgr.tr_key("logs.count_loaded", count=len(records)))
         self._filter_logs()
 
     def _filter_logs(self, query: str = "") -> None:
@@ -280,16 +299,19 @@ class LogsPage(QWidget):
             if match:
                 visible += 1
 
+        tr_k = self._lang_mgr.tr_key
+        total = self._table.rowCount()
         self._count_label.setText(
-            f"Showing {visible} of {self._table.rowCount()} entries"
-            if search else f"{self._table.rowCount()} entries loaded"
+            tr_k("logs.count_filtered", visible=visible, total=total)
+            if search else tr_k("logs.count_loaded", count=total)
         )
 
     def _export_logs(self) -> None:
         """Export logs to a text file."""
+        tr_k = self._lang_mgr.tr_key
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Export System Logs", "lan_manager_logs.txt",
-            "Text Files (*.txt);;All Files (*)"
+            self, tr_k("logs.export_title"), "lan_manager_logs.txt",
+            tr_k("common.text_files_filter")
         )
         if file_path:
             records = memory_handler.get_records()
@@ -302,24 +324,30 @@ class LogsPage(QWidget):
                         src = (r.get('module') or r.get('source') or 'app') if isinstance(r, dict) else getattr(r, 'source', 'app')
                         msg = r.get('message', '') if isinstance(r, dict) else getattr(r, 'message', '')
                         f.write(f"[{ts}] [{lvl:<7}] [{src}] {msg}\n")
-                self.show_toast.emit(f"Exported {len(records)} logs successfully", "success")
+                self.show_toast.emit(tr_k("logs.export_ok", count=len(records)), "success")
             except OSError as e:
-                self.show_toast.emit(f"Export failed: {str(e)}", "error")
+                self.show_toast.emit(tr_k("logs.export_fail", error=str(e)), "error")
 
     def _clear_logs(self) -> None:
         """Clear memory log records."""
+        tr_k = self._lang_mgr.tr_key
         dialog = ConfirmDialog(
-            "Clear System Logs",
-            "Are you sure you want to clear the active memory log records? Diagnostic entries will be removed from view.",
-            confirm_label="Clear Logs",
+            tr_k("logs.clear_title"),
+            tr_k("logs.clear_msg"),
+            confirm_label=tr_k("logs.clear_confirm"),
             danger=True,
             parent=self
         )
         if dialog.exec():
             memory_handler.clear()
             self._load_logs()
-            self.show_toast.emit("Log records cleared", "info")
+            self.show_toast.emit(tr_k("logs.cleared_toast"), "info")
 
     def refresh(self) -> None:
         """Refresh logs data."""
         self._load_logs()
+
+    def cleanup(self) -> None:
+        """Stop auto-refresh timer cleanly."""
+        if hasattr(self, "_refresh_timer") and self._refresh_timer.isActive():
+            self._refresh_timer.stop()

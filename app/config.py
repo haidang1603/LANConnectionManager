@@ -1,18 +1,25 @@
 """App configuration module."""
 import os
+import sys
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Optional
 
 
-# Base directories
-BASE_DIR = Path(__file__).resolve().parent.parent
+# Base directories: persist data/ and logs/ next to the .exe when frozen with PyInstaller
+if getattr(sys, "frozen", False):
+    BASE_DIR = Path(sys.executable).resolve().parent
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    RESOURCE_DIR = BASE_DIR
+
 DATA_DIR = BASE_DIR / "data"
 LOGS_DIR = BASE_DIR / "logs"
 
 # Ensure directories exist
-DATA_DIR.mkdir(exist_ok=True)
-LOGS_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
 
 
 @dataclass

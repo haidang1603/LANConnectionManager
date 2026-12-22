@@ -7,6 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 _app = QApplication.instance() or QApplication(sys.argv)
@@ -449,6 +450,53 @@ class TestPhase07UIComponents(unittest.TestCase):
 
         dev_page = DevicesPage(DeviceService(self.db), self.db)
         self.assertTrue(hasattr(dev_page, "_alloc_btn"))
+        # Default (unauthenticated) must be denied
+        self.assertFalse(dev_page._alloc_btn.isEnabled())
+        self.assertTrue(dev_page._alloc_btn.isHidden())
+        self.assertFalse(dev_page._block_btn.isEnabled())
+        self.assertTrue(dev_page._block_btn.isHidden())
+
+        # Standard user (Member, role_id=2) must NOT have resource allocation or block controls
+        ok_u, _m_u, std_member = self.members.register_member("stdcheck", "Std Check", "pass123")
+        self.assertTrue(ok_u)
+        dev_page.set_current_user(std_member)
+        self.assertFalse(dev_page._alloc_btn.isEnabled())
+        self.assertTrue(dev_page._alloc_btn.isHidden())
+        self.assertFalse(dev_page._block_btn.isEnabled())
+        self.assertTrue(dev_page._block_btn.isHidden())
+
+        # DeviceDetailsDialog default must be read-only (no silent "admin" fallback)
+        ro_dlg = DeviceDetailsDialog(self.device, self.db)
+        self.assertFalse(ro_dlg._can_edit)
+        self.assertFalse(ro_dlg._can_allocate)
+        self.assertFalse(ro_dlg._quota_mb_spin.isEnabled())
+        self.assertFalse(ro_dlg._reset_usage_btn.isEnabled())
+        self.assertFalse(hasattr(ro_dlg, "_save_alloc_btn"))
+        ro_dlg.close()
+
+        # Network Manager (role_id=3) can manage/block devices but cannot allocate quotas
+        ok_nm, _m_nm, netmgr = self.members.register_member("netmgr1", "Net Mgr", "pass123", role_id=3)
+        self.assertTrue(ok_nm)
+        dev_page.set_current_user(netmgr)
+        self.assertTrue(dev_page._block_btn.isEnabled())
+        self.assertFalse(dev_page._block_btn.isHidden())
+        self.assertFalse(dev_page._alloc_btn.isEnabled())
+        self.assertTrue(dev_page._alloc_btn.isHidden())
+        nm_ok, _nm_msg = DeviceResourceService(self.db).allocate_resources(
+            actor_name=netmgr.username,
+            actor_member_id=netmgr.id,
+            device_id=self.device.id,
+            ip_address=self.device.ip_address,
+            allocated_quota_mb=10.0,
+        )
+        self.assertFalse(nm_ok)
+
+        # Administrator (role_id=1) gets both controls
+        dev_page.set_current_user(self.admin)
+        self.assertTrue(dev_page._alloc_btn.isEnabled())
+        self.assertFalse(dev_page._alloc_btn.isHidden())
+        self.assertTrue(dev_page._block_btn.isEnabled())
+        self.assertFalse(dev_page._block_btn.isHidden())
         dev_page.close()
 
         conn_page = ConnectionsPage(
@@ -465,6 +513,426 @@ class TestPhase07UIComponents(unittest.TestCase):
         self.assertTrue(conn_page._chat_filter_btn.isEnabled())
         conn_page.cleanup()
         conn_page.close()
+
+    def test_connections_page_three_group_navigation_and_persistence(self):
+        from app.i18n import get_language_manager
+        from ui.themes import get_theme_manager
+
+        lang_mgr = get_language_manager()
+        prev_lang = lang_mgr.current_language
+        lang_mgr.set_language("en")
+        theme_mgr = get_theme_manager()
+        prev_theme = theme_mgr.current_theme
+
+        conn_page = ConnectionsPage(
+            ConnectionService(self.db), MonitoringService(self.db), db=self.db
+        )
+        src_file = os.path.join(self.tmp_dir.name, "nav_test.txt")
+        recv_dir = os.path.join(self.tmp_dir.name, "nav_recv")
+        os.makedirs(recv_dir, exist_ok=True)
+        with open(src_file, "w", encoding="utf-8") as fp:
+            fp.write("connection-manager-navigation-payload")
+
+        try:
+            # 1. Exact hierarchy: 3 level-1 groups + 4 level-2 tabs inside Network Connections
+            self.assertEqual(conn_page._group_stack.count(), 3)
+            self.assertEqual(conn_page._group_nav.current_key, "network")
+            self.assertEqual(conn_page._tabs.count(), 4)
+            self.assertEqual(
+                [conn_page._tabs.tabText(i) for i in range(4)],
+                ["Active", "TCP Server", "TCP Client", "UDP"],
+            )
+
+            # 2. Switch across all 3 groups and all 4 sub-tabs, verifying drafts survive
+            conn_page._client_msg_input.setText("draft-tcp-msg")
+            conn_page._chat_input.setText("draft-chat-msg")
+            conn_page.switch_group("chat")
+            self.assertIs(conn_page._group_stack.currentWidget(), conn_page._chat_tab)
+            conn_page.switch_group("file")
+            self.assertIs(conn_page._group_stack.currentWidget(), conn_page._file_tab)
+            conn_page.switch_group("network")
+            self.assertIs(conn_page._group_stack.currentWidget(), conn_page._network_group_page)
+            for idx in range(4):
+                conn_page._tabs.setCurrentIndex(idx)
+                self.assertEqual(conn_page._tabs.currentIndex(), idx)
+            self.assertEqual(conn_page._client_msg_input.text(), "draft-tcp-msg")
+            self.assertEqual(conn_page._chat_input.text(), "draft-chat-msg")
+            conn_page._client_msg_input.clear()
+            conn_page._chat_input.clear()
+
+            # 3. Active Connections refresh
+            conn_page._refresh_active()
+            self.assertIn("connection(s)", conn_page._active_count_lbl.text())
+
+            # 4. Host All / Stop All starts all 4 services cleanly
+            conn_page._server_port.setValue(45200)
+            conn_page._udp_port.setValue(45201)
+            conn_page._chat_port.setValue(45202)
+            conn_page._file_recv_port.setValue(45203)
+            conn_page._file_server.configure(port=45203, save_dir=recv_dir, ip_version="ipv4")
+
+            conn_page._toggle_host_all(confirm=False)
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                _app.processEvents()
+                if (
+                    all(conn_page.get_service_statuses().values())
+                    and not conn_page._managed_sessions_strip.isHidden()
+                    and not conn_page._managed_tcp_srv_btn.isHidden()
+                ):
+                    break
+                time.sleep(0.03)
+            self.assertTrue(all(conn_page.get_service_statuses().values()))
+            self.assertFalse(conn_page._managed_sessions_strip.isHidden())
+            self.assertFalse(conn_page._managed_tcp_srv_btn.isHidden())
+
+            # 5. Live TCP Client connect + switch groups without losing connection + send/receive
+            conn_page._client_ip.setText("127.0.0.1")
+            conn_page._client_port.setValue(45200)
+            conn_page._toggle_tcp_client()
+            deadline = time.time() + 3.0
+            while not conn_page._tcp_client.is_connected and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.03)
+            self.assertTrue(conn_page._tcp_client.is_connected)
+
+            conn_page.switch_group("chat")
+            conn_page.switch_group("file")
+            self.assertTrue(conn_page._tcp_client.is_connected)
+            conn_page._client_msg_input.setText("hello-tcp")
+            conn_page._client_send()
+            deadline = time.time() + 3.0
+            while "hello-tcp" not in conn_page._server_log.toPlainText() and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.03)
+            self.assertIn("hello-tcp", conn_page._server_log.toPlainText())
+
+            # 6. Live UDP send/receive
+            conn_page._udp_target_ip.setText("127.0.0.1")
+            conn_page._udp_target_port.setValue(45201)
+            conn_page._udp_msg_input.setText("hello-udp")
+            conn_page._udp_send()
+            deadline = time.time() + 3.0
+            while "From " not in conn_page._udp_log.toPlainText() and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.03)
+            self.assertIn("hello-udp", conn_page._udp_log.toPlainText())
+
+            # 7. Live LAN Chat join + message + unread badge when on File Transfer group
+            conn_page.switch_group("file")
+            conn_page._chat_username.setText("admin")
+            conn_page._chat_server_ip.setText("127.0.0.1")
+            conn_page._chat_port.setValue(45202)
+            conn_page._toggle_chat_client()
+            deadline = time.time() + 3.0
+            while not conn_page._chat_client.is_connected and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.03)
+            self.assertTrue(conn_page._chat_client.is_connected)
+
+            conn_page._chat_client.send_chat_message("ping-unread-badge")
+            deadline = time.time() + 3.0
+            while conn_page._chat_unread_count == 0 and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.03)
+            self.assertGreaterEqual(conn_page._chat_unread_count, 1)
+            conn_page.switch_group("chat")
+            self.assertEqual(conn_page._chat_unread_count, 0)
+
+            # 8. Live File Transfer send & receive (SHA-256 verified)
+            conn_page._file_target_ip.setText("127.0.0.1")
+            conn_page._file_target_port.setValue(45203)
+            conn_page._file_sender_user.setText("admin")
+            conn_page._file_path_input.setText(src_file)
+            conn_page._send_file()
+            deadline = time.time() + 4.0
+            while "File received & SHA-256 verified: nav_test.txt" not in conn_page._file_log.toPlainText() and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.03)
+            self.assertIn("File received & SHA-256 verified: nav_test.txt", conn_page._file_log.toPlainText())
+            self.assertTrue(os.path.isfile(os.path.join(recv_dir, "nav_test.txt")))
+
+            # 9. Theme switch (Light <-> Dark), Language switch (VI <-> EN), and resize checks
+            theme_mgr.set_theme("light", target=conn_page)
+            theme_mgr.set_theme("dark", target=conn_page)
+            lang_mgr.set_language("vi")
+            self.assertEqual(conn_page._tabs.tabText(0), "Đang hoạt động")
+            lang_mgr.set_language("en")
+            self.assertEqual(conn_page._tabs.tabText(0), "Active")
+            for w, h in ((1280, 720), (1366, 768), (1920, 1080)):
+                conn_page.resize(w, h)
+                _app.processEvents()
+
+            # 10. Clean disconnect TCP/Chat and Stop All
+            conn_page._toggle_tcp_client()
+            conn_page._toggle_chat_client()
+            conn_page._toggle_host_all(confirm=False)
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                _app.processEvents()
+                if not any(conn_page.get_service_statuses().values()) and not conn_page._tcp_client.is_connected:
+                    break
+                time.sleep(0.03)
+            self.assertFalse(any(conn_page.get_service_statuses().values()))
+        finally:
+            conn_page.cleanup()
+            conn_page.close()
+            lang_mgr.set_language(prev_lang)
+            theme_mgr.set_theme(prev_theme)
+
+    def test_lan_chat_inline_file_attach_and_cards(self):
+        from app.i18n import get_language_manager
+
+        lang_mgr = get_language_manager()
+        prev_lang = lang_mgr.current_language
+        lang_mgr.set_language("en")
+
+        conn_page = ConnectionsPage(
+            ConnectionService(self.db), MonitoringService(self.db), db=self.db
+        )
+        src_file = os.path.join(self.tmp_dir.name, "chat_inline_doc.txt")
+        recv_dir = os.path.join(self.tmp_dir.name, "chat_inline_recv")
+        os.makedirs(recv_dir, exist_ok=True)
+        with open(src_file, "w", encoding="utf-8") as fp:
+            fp.write("zalo-telegram-style-lan-chat-file")
+
+        try:
+            # Initially disabled until chat is active
+            self.assertFalse(conn_page._chat_attach_btn.isEnabled())
+
+            # Configure ephemeral ports for Chat (45302) and File Receiver (45303)
+            conn_page._chat_port.setValue(45302)
+            conn_page._file_recv_port.setValue(45303)
+            conn_page._file_target_port.setValue(45303)
+            conn_page._file_server.configure(port=45303, save_dir=recv_dir, ip_version="ipv4")
+
+            conn_page._toggle_chat_server()
+            conn_page._toggle_file_server()
+            deadline = time.time() + 4.0
+            while time.time() < deadline:
+                _app.processEvents()
+                if conn_page._chat_server.isRunning() and conn_page._file_server.isRunning() and conn_page._chat_attach_btn.isEnabled():
+                    break
+                time.sleep(0.03)
+            self.assertTrue(conn_page._chat_attach_btn.isEnabled())
+
+            # Join chat as client on loopback -> target auto-resolves to 127.0.0.1
+            conn_page._chat_username.setText("admin")
+            conn_page._chat_server_ip.setText("127.0.0.1")
+            conn_page._toggle_chat_client()
+            deadline = time.time() + 3.0
+            while not conn_page._chat_client.is_connected and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.03)
+            self.assertTrue(conn_page._chat_client.is_connected)
+            self.assertEqual(conn_page._resolve_chat_file_target_ip(), "127.0.0.1")
+
+            # Send file directly inside LAN Chat (Zalo/Telegram flow)
+            conn_page.switch_group("chat")
+            conn_page._send_chat_files([src_file])
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                _app.processEvents()
+                plain = conn_page._chat_display.toPlainText()
+                if (
+                    "Sent File (SHA-256 Verified)" in plain
+                    and "Received File (SHA-256 Verified)" in plain
+                    and "chat_inline_doc.txt" in plain
+                ):
+                    break
+                time.sleep(0.03)
+
+            chat_text = conn_page._chat_display.toPlainText()
+            self.assertIn("Sent File (SHA-256 Verified)", chat_text)
+            self.assertIn("Received File (SHA-256 Verified)", chat_text)
+            self.assertIn("chat_inline_doc.txt", chat_text)
+            self.assertTrue(os.path.isfile(os.path.join(recv_dir, "chat_inline_doc.txt")))
+
+            # Muting chat disables attach button too
+            conn_page.set_chat_restricted(True, "Muted")
+            self.assertFalse(conn_page._chat_attach_btn.isEnabled())
+            conn_page.set_chat_restricted(False)
+            self.assertTrue(conn_page._chat_attach_btn.isEnabled())
+
+            # EN/VI labels
+            lang_mgr.set_language("vi")
+            self.assertEqual(conn_page._chat_attach_btn.text(), "Gửi tệp")
+            self.assertEqual(conn_page._chat_open_files_btn.text(), "Tệp đã nhận")
+            lang_mgr.set_language("en")
+            self.assertEqual(conn_page._chat_attach_btn.text(), "Attach")
+        finally:
+            conn_page.cleanup()
+            conn_page.close()
+            lang_mgr.set_language(prev_lang)
+
+    def test_socket_services_attached_and_device_quotas_enforced(self):
+        from network.socket_manager import TCPClient, TCPServer, UDPManager
+
+        conn_page = ConnectionsPage(
+            ConnectionService(self.db), MonitoringService(self.db), db=self.db
+        )
+        try:
+            self.assertIsNotNone(conn_page._tcp_server._device_resource_service)
+            self.assertIsNotNone(conn_page._tcp_client._device_resource_service)
+            self.assertIsNotNone(conn_page._tcp_client._permission_service)
+            self.assertIsNotNone(conn_page._tcp_client._conn_limit_service)
+            self.assertIsNotNone(conn_page._udp_manager._device_resource_service)
+            self.assertIsNotNone(conn_page._udp_manager._permission_service)
+            self.assertIsNotNone(conn_page._chat_server._device_resource_service)
+            self.assertIsNotNone(conn_page._file_server._device_resource_service)
+
+            conn_page.set_current_user(self.admin)
+            self.assertEqual(conn_page._tcp_client._user_id, self.admin.id)
+            self.assertEqual(conn_page._tcp_client._username, self.admin.username)
+            self.assertEqual(conn_page._udp_manager._user_id, self.admin.id)
+            self.assertEqual(conn_page._file_sender_user.text(), self.admin.username)
+        finally:
+            conn_page.cleanup()
+            conn_page.close()
+
+        # Restrict loopback device: disallow TCP, UDP, RECEIVE, and cap connections at 1
+        drs = DeviceResourceService(self.db)
+        ok, msg = drs.allocate_resources(
+            actor_name=self.admin.username,
+            actor_member_id=self.admin.id,
+            device_id=self.device.id,
+            ip_address="127.0.0.1",
+            allow_tcp=False,
+            allow_udp=False,
+            allow_file_receive=False,
+            max_connections=1,
+        )
+        self.assertTrue(ok, msg)
+
+        ok_rx, _rx_msg, _rx_bw = drs.validate_device_transfer("127.0.0.1", 10, direction="RECEIVE")
+        self.assertFalse(ok_rx)
+        ok_conn, _ = drs.validate_device_connection("127.0.0.1", 1)
+        self.assertFalse(ok_conn)
+        ok_tcp, _ = drs.validate_device_protocol("127.0.0.1", "TCP")
+        self.assertFalse(ok_tcp)
+        ok_udp, _ = drs.validate_device_protocol("127.0.0.1", "UDP")
+        self.assertFalse(ok_udp)
+
+        # TCPClient & UDPManager block disallowed protocol immediately
+        client = TCPClient()
+        client.attach_services(self.db, device_resource_service=drs)
+        errors: list[str] = []
+        client.connection_error.connect(errors.append)
+        client.configure("127.0.0.1", 45400, ip_version="ipv4")
+        client.run()
+        self.assertTrue(any("TCP" in e or "denied" in e.lower() for e in errors))
+
+        udp = UDPManager()
+        udp.attach_services(self.db, device_resource_service=drs)
+        udp_errors: list[str] = []
+        udp.udp_error.connect(udp_errors.append)
+        udp.configure(45401, ip_version="ipv4")
+        self.assertFalse(udp.send_message("127.0.0.1", 45402, "blocked"))
+        self.assertTrue(any("UDP" in e or "denied" in e.lower() for e in udp_errors))
+
+        # TCPServer rejects connection from disallowed device
+        srv = TCPServer()
+        srv.attach_services(self.db, device_resource_service=drs)
+        srv_errors: list[str] = []
+        srv.server_error.connect(srv_errors.append)
+        srv.configure(port=45403, host="127.0.0.1", ip_version="ipv4")
+        srv.start()
+        deadline = time.time() + 2.0
+        while not srv.is_running and time.time() < deadline:
+            _app.processEvents()
+            time.sleep(0.02)
+        try:
+            self.assertTrue(srv.is_running)
+            import socket
+            with socket.create_connection(("127.0.0.1", 45403), timeout=1.0) as s:
+                s.settimeout(1.0)
+                try:
+                    data = s.recv(128)
+                except OSError:
+                    data = b""
+                self.assertEqual(data, b"")
+            deadline = time.time() + 1.5
+            while not srv_errors and time.time() < deadline:
+                _app.processEvents()
+                time.sleep(0.02)
+            self.assertTrue(any("rejected" in e.lower() or "tcp" in e.lower() for e in srv_errors))
+        finally:
+            srv.stop()
+            srv.wait(2000)
+
+    def test_scanner_stop_exits_promptly_and_chat_clickable_broadcast_and_dialog_i18n(self):
+        from PySide6.QtWidgets import QListWidgetItem, QTextBrowser
+        from app.i18n import get_language_manager
+        from network.scanner import LANScanner
+
+        # 1. Scanner stop exits promptly mid-scan without hanging on executor.__exit__
+        scanner = LANScanner()
+        scanner.configure(
+            ip_list=[f"192.0.2.{i}" for i in range(1, 201)],
+            timeout=2.0,
+            thread_count=20,
+            include_ndp=False,
+        )
+        scanner.start()
+        time.sleep(0.15)
+        t0 = time.monotonic()
+        scanner.stop()
+        finished = scanner.wait(2500)
+        self.assertTrue(finished, "LANScanner did not stop within 2.5s")
+        self.assertLess(time.monotonic() - t0, 2.5)
+
+        # 2. LAN Chat uses QTextBrowser with clickable file link + multi-peer broadcast queue
+        lang_mgr = get_language_manager()
+        prev_lang = lang_mgr.current_language
+        lang_mgr.set_language("en")
+        conn_page = ConnectionsPage(
+            ConnectionService(self.db), MonitoringService(self.db), db=self.db
+        )
+        src_file = os.path.join(self.tmp_dir.name, "broadcast.txt")
+        with open(src_file, "w", encoding="utf-8") as fp:
+            fp.write("broadcast-payload")
+        try:
+            self.assertIsInstance(conn_page._chat_display, QTextBrowser)
+            conn_page._append_chat_file_card(
+                "Received File", "broadcast.txt", "(17 B)", "#22C55E", local_path=src_file
+            )
+            self.assertIn("[Open File]", conn_page._chat_display.toHtml())
+            self.assertIn("file://", conn_page._chat_display.toHtml())
+
+            # Populate two online peers and verify multi-peer job queue
+            for uname, ip in (("peerA", "127.0.0.1"), ("peerB", "10.0.0.2")):
+                it = QListWidgetItem(f"[ONLINE] {uname} ({ip})")
+                it.setData(Qt.ItemDataRole.UserRole, uname)
+                it.setData(Qt.ItemDataRole.UserRole + 1, ip)
+                conn_page._chat_users_list.addItem(it)
+
+            conn_page._chat_send_all_chk.setChecked(True)
+            with patch.object(conn_page._chat_server, "isRunning", return_value=True), \
+                 patch.object(conn_page, "_start_next_queued_transfer"):
+                conn_page._send_chat_files([src_file])
+            self.assertEqual(len(conn_page._file_queue_jobs), 2)
+            self.assertEqual(conn_page.active_transfer_count(), 2)
+            self.assertEqual(conn_page._transfer_table.rowCount(), 2)
+            conn_page._cancel_transfer()
+            self.assertEqual(len(conn_page._file_queue_jobs), 0)
+
+            # 3. DeviceDetailsDialog EN/VI live retranslation
+            dlg = DeviceDetailsDialog(self.device, self.db, can_edit=True)
+            try:
+                lang_mgr.set_language("vi")
+                self.assertEqual(dlg._tabs.tabText(0), "Tổng quan")
+                self.assertEqual(dlg._tabs.tabText(5), "Cấp phát tài nguyên")
+                self.assertEqual(dlg._chk_dev_tcp.text(), "Cho phép TCP")
+                lang_mgr.set_language("en")
+                self.assertEqual(dlg._tabs.tabText(0), "Overview")
+                self.assertEqual(dlg._tabs.tabText(5), "Resource Allocation")
+                self.assertEqual(dlg._chk_dev_tcp.text(), "Allow TCP")
+            finally:
+                dlg.reject()
+        finally:
+            conn_page.cleanup()
+            conn_page.close()
+            lang_mgr.set_language(prev_lang)
 
 
 if __name__ == "__main__":

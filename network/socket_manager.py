@@ -21,6 +21,21 @@ from network.network_utils import (
 logger = logging.getLogger(__name__)
 
 
+def _normalize_ip_key(ip: str) -> str:
+    """Normalize IP strings so ::ffff:192.168.1.15 matches 192.168.1.15."""
+    raw = (ip or "").strip().strip("[]")
+    if not raw:
+        return ""
+    try:
+        import ipaddress
+        parsed = ipaddress.ip_address(raw)
+        if isinstance(parsed, ipaddress.IPv6Address) and parsed.ipv4_mapped is not None:
+            return str(parsed.ipv4_mapped)
+        return str(parsed)
+    except ValueError:
+        return raw
+
+
 def _compute_file_sha256(file_path: str) -> str:
     """Compute SHA-256 hex digest of a file in streaming 64KB chunks."""
     digest = hashlib.sha256()
@@ -64,9 +79,19 @@ class TCPServer(QThread):
         self._running: bool = False
         self._server_socket: Optional[socket.socket] = None
         self._clients: Dict[str, socket.socket] = {}
+        self._client_ips: Dict[str, str] = {}
         self._clients_lock = threading.Lock()
         self._max_clients: int = 20
         self._buffer_size: int = 4096
+        self._block_service = None
+        self._device_resource_service = None
+
+    def attach_services(self, db, block_service=None, device_resource_service=None) -> None:
+        """Attach block and per-device resource/protocol enforcement services."""
+        from services.block_service import BlockManagementService
+        from services.device_resource_service import DeviceResourceService
+        self._block_service = block_service or BlockManagementService(db)
+        self._device_resource_service = device_resource_service or DeviceResourceService(db)
 
     def configure(self, port: int = 5000, host: str = "",
                   max_clients: int = 20, buffer_size: int = 4096,
@@ -91,7 +116,7 @@ class TCPServer(QThread):
         return list(self._clients.keys())
 
     def stop(self) -> None:
-        """Stop the server gracefully."""
+        """Stop the server gracefully and close active client sockets."""
         self._running = False
         # Close server socket to unblock accept()
         if self._server_socket:
@@ -99,6 +124,40 @@ class TCPServer(QThread):
                 self._server_socket.close()
             except OSError:
                 pass
+        with self._clients_lock:
+            clients_snapshot = list(self._clients.values())
+        for sock in clients_snapshot:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def disconnect_ip(self, target_ip: str) -> int:
+        """Immediately disconnect all active TCP clients matching target_ip."""
+        target = _normalize_ip_key(target_ip)
+        if not target:
+            return 0
+        to_close = []
+        with self._clients_lock:
+            for addr, ip in list(self._client_ips.items()):
+                if _normalize_ip_key(ip) == target:
+                    sock = self._clients.get(addr)
+                    if sock:
+                        to_close.append(sock)
+        for sock in to_close:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        return len(to_close)
 
     def send_to_client(self, client_addr: str, message: str) -> bool:
         """Send message to a specific client.
@@ -158,9 +217,28 @@ class TCPServer(QThread):
                 while self._running:
                     try:
                         client_socket, addr = self._server_socket.accept()
+                        remote_ip = str(addr[0])
                         client_addr = format_ip_port(addr[0], addr[1])
+                        if self._block_service and self._block_service.is_device_blocked(remote_ip):
+                            self.server_error.emit(f"TCP connection from blocked device {remote_ip} rejected.")
+                            client_socket.close()
+                            continue
+                        if self._device_resource_service:
+                            p_ok, p_msg = self._device_resource_service.validate_device_protocol(remote_ip, "TCP")
+                            if not p_ok:
+                                self.server_error.emit(p_msg)
+                                client_socket.close()
+                                continue
+                            with self._clients_lock:
+                                cur_ip_count = sum(1 for v in self._client_ips.values() if v == remote_ip)
+                            c_ok, c_msg = self._device_resource_service.validate_device_connection(remote_ip, cur_ip_count)
+                            if not c_ok:
+                                self.server_error.emit(c_msg)
+                                client_socket.close()
+                                continue
                         with self._clients_lock:
                             self._clients[client_addr] = client_socket
+                            self._client_ips[client_addr] = remote_ip
                         self.client_connected.emit(client_addr)
                         logger.info("Client connected: %s", client_addr)
 
@@ -217,6 +295,7 @@ class TCPServer(QThread):
         """Remove and clean up a client connection."""
         with self._clients_lock:
             client_sock = self._clients.pop(client_addr, None)
+            self._client_ips.pop(client_addr, None)
         if client_sock:
             try:
                 client_sock.close()
@@ -276,19 +355,27 @@ class TCPClient(QThread):
         self._conn_limit_service = None
         self._policy_service = None
         self._permission_service = None
+        self._device_resource_service = None
 
     def attach_services(self, db, user_id: Optional[int] = None, username: str = "",
                         conn_limit_service=None, policy_service=None,
-                        permission_service=None) -> None:
-        """Attach Phase 04 access control & connection limit services."""
+                        permission_service=None, device_resource_service=None) -> None:
+        """Attach Phase 04 access control, connection limit, and device protocol services."""
         from services.connection_limit_service import ConnectionLimitService
         from services.resource_policy_service import ResourcePolicyService
         from services.permission_service import PermissionService
+        from services.device_resource_service import DeviceResourceService
         self._user_id = user_id
         self._username = username
         self._policy_service = policy_service or ResourcePolicyService(db)
         self._conn_limit_service = conn_limit_service or ConnectionLimitService(db, policy_service=self._policy_service)
         self._permission_service = permission_service or PermissionService(db)
+        self._device_resource_service = device_resource_service or DeviceResourceService(db)
+
+    def set_actor(self, user_id: Optional[int], username: str = "") -> None:
+        """Update active authenticated user context for RBAC and session accounting."""
+        self._user_id = user_id
+        self._username = username
 
     def configure(self, host: str, port: int,
                   timeout: float = 5.0, buffer_size: int = 4096,
@@ -348,6 +435,12 @@ class TCPClient(QThread):
                 ok, reason = self._policy_service.validate_tcp_client(self._user_id)
                 if not ok:
                     self.connection_error.emit(reason)
+                    return
+
+            if self._device_resource_service and self._host:
+                d_ok, d_msg = self._device_resource_service.validate_device_protocol(self._host, "TCP")
+                if not d_ok:
+                    self.connection_error.emit(d_msg)
                     return
 
             if self._conn_limit_service:
@@ -453,19 +546,27 @@ class UDPManager(QThread):
         self._conn_limit_service = None
         self._policy_service = None
         self._permission_service = None
+        self._device_resource_service = None
 
     def attach_services(self, db, user_id: Optional[int] = None, username: str = "",
                         conn_limit_service=None, policy_service=None,
-                        permission_service=None) -> None:
-        """Attach Phase 04 access control & connection limit services."""
+                        permission_service=None, device_resource_service=None) -> None:
+        """Attach Phase 04 access control, connection limit, and device protocol services."""
         from services.connection_limit_service import ConnectionLimitService
         from services.resource_policy_service import ResourcePolicyService
         from services.permission_service import PermissionService
+        from services.device_resource_service import DeviceResourceService
         self._user_id = user_id
         self._username = username
         self._policy_service = policy_service or ResourcePolicyService(db)
         self._conn_limit_service = conn_limit_service or ConnectionLimitService(db, policy_service=self._policy_service)
         self._permission_service = permission_service or PermissionService(db)
+        self._device_resource_service = device_resource_service or DeviceResourceService(db)
+
+    def set_actor(self, user_id: Optional[int], username: str = "") -> None:
+        """Update active authenticated user context for RBAC and session accounting."""
+        self._user_id = user_id
+        self._username = username
 
     def configure(self, port: int = 5001, buffer_size: int = 4096,
                   host: str = "", ip_version: str = "auto") -> None:
@@ -516,6 +617,12 @@ class UDPManager(QThread):
                     self.udp_error.emit(reason)
                     return False
 
+            if self._device_resource_service and target_ip:
+                d_ok, d_msg = self._device_resource_service.validate_device_protocol(target_ip, "UDP")
+                if not d_ok:
+                    self.udp_error.emit(d_msg)
+                    return False
+
             candidates = resolve_socket_addresses(
                 target_ip, target_port,
                 socktype=socket.SOCK_DGRAM,
@@ -559,6 +666,11 @@ class UDPManager(QThread):
             while self._running:
                 try:
                     data, addr = self._socket.recvfrom(self._buffer_size)
+                    if self._device_resource_service:
+                        d_ok, d_msg = self._device_resource_service.validate_device_protocol(str(addr[0]), "UDP")
+                        if not d_ok:
+                            self.udp_error.emit(d_msg)
+                            continue
                     message = data.decode('utf-8', errors='replace')
                     sender = format_ip_port(addr[0], addr[1])
                     self.message_received.emit(sender, message)
@@ -626,6 +738,8 @@ class FileTransferServer(QThread):
         self._permission_service = None
         self._transfer_repo = None
         self._device_resource_service = None
+        self._active_remote_ips: Dict[str, int] = {}
+        self._active_ips_lock = threading.Lock()
 
     def attach_services(self, db, policy_service=None, block_service=None,
                         audit_service=None, member_service=None,
@@ -740,6 +854,7 @@ class FileTransferServer(QThread):
         usage_log_id: Optional[int] = None
         save_path: Optional[str] = None
         transfer_completed = False
+        tracked_remote_ip = ""
         try:
             client_socket.settimeout(120.0)
             try:
@@ -841,16 +956,43 @@ class FileTransferServer(QThread):
                             self.transfer_error.emit(f"File transfer from {sender} rejected: {q_msg}")
                             return
 
-            if self._device_resource_service and remote_ip:
-                dev_ok, dev_msg, dev_rate_bps = self._device_resource_service.validate_device_transfer(
-                    remote_ip, file_size
-                )
-                if not dev_ok:
-                    self._send_rejection(client_socket, dev_msg)
-                    self.transfer_error.emit(f"File transfer from {sender} rejected: {dev_msg}")
-                    return
-                if dev_rate_bps > 0 and (user_rate_bps == 0 or dev_rate_bps < user_rate_bps):
-                    user_rate_bps = dev_rate_bps
+            if self._device_resource_service:
+                try:
+                    local_ip = str(client_socket.getsockname()[0])
+                except OSError:
+                    local_ip = ""
+                if local_ip and local_ip not in ("0.0.0.0", "::"):
+                    rcv_ok, rcv_msg, _rcv_bw = self._device_resource_service.validate_device_transfer(
+                        local_ip, file_size, direction="RECEIVE"
+                    )
+                    if not rcv_ok:
+                        self._send_rejection(client_socket, rcv_msg)
+                        self.transfer_error.emit(f"File transfer from {sender} rejected: {rcv_msg}")
+                        return
+                if remote_ip:
+                    with self._active_ips_lock:
+                        cur_ft_conns = self._active_remote_ips.get(remote_ip, 0)
+                    dc_ok, dc_msg = self._device_resource_service.validate_device_connection(remote_ip, cur_ft_conns)
+                    if not dc_ok:
+                        self._send_rejection(client_socket, dc_msg)
+                        self.transfer_error.emit(f"File transfer from {sender} rejected: {dc_msg}")
+                        return
+                    dev_ok, dev_msg, dev_rate_bps = self._device_resource_service.validate_device_transfer(
+                        remote_ip, file_size, direction="SEND"
+                    )
+                    if not dev_ok:
+                        self._send_rejection(client_socket, dev_msg)
+                        self.transfer_error.emit(f"File transfer from {sender} rejected: {dev_msg}")
+                        return
+                    if dev_rate_bps > 0 and (user_rate_bps == 0 or dev_rate_bps < user_rate_bps):
+                        user_rate_bps = dev_rate_bps
+                    with self._active_ips_lock:
+                        self._active_remote_ips[remote_ip] = self._active_remote_ips.get(remote_ip, 0) + 1
+                    tracked_remote_ip = remote_ip
+                else:
+                    tracked_remote_ip = ""
+            else:
+                tracked_remote_ip = ""
 
             if self._conn_limit_service:
                 c_ok, c_msg, session_key = self._conn_limit_service.acquire_session(
@@ -929,8 +1071,8 @@ class FileTransferServer(QThread):
                         status="COMPLETED",
                         bytes_transferred=bytes_received,
                     ))
-                except Exception:
-                    pass
+                except Exception as repo_err:
+                    logger.debug("Failed to persist received transfer record: %s", repo_err)
 
             # Send acknowledgment
             client_socket.sendall(b"OK")
@@ -956,6 +1098,13 @@ class FileTransferServer(QThread):
             self.transfer_error.emit(f"File receive error: {str(e)}")
             logger.error("File receive error: %s", e)
         finally:
+            if tracked_remote_ip:
+                with self._active_ips_lock:
+                    cnt = self._active_remote_ips.get(tracked_remote_ip, 0) - 1
+                    if cnt > 0:
+                        self._active_remote_ips[tracked_remote_ip] = cnt
+                    else:
+                        self._active_remote_ips.pop(tracked_remote_ip, None)
             if self._conn_limit_service and session_key:
                 self._conn_limit_service.release_session(session_key)
             try:
@@ -1268,13 +1417,58 @@ class LANChatServer(QThread):
         self._ip_version = ip_version or "auto"
 
     def stop(self) -> None:
-        """Stop the chat server."""
+        """Stop the chat server and close active client sockets to unblock workers."""
         self._running = False
         if self._server_socket:
             try:
                 self._server_socket.close()
             except OSError:
                 pass
+        with self._clients_lock:
+            clients_snapshot = list(self._clients.values())
+        for info in clients_snapshot:
+            sock = info.get('socket')
+            if sock:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def disconnect_ip(self, target_ip: str, reason: str = "Device blocked by administrator") -> int:
+        """Immediately disconnect all active LAN Chat clients matching target_ip."""
+        target = _normalize_ip_key(target_ip)
+        if not target:
+            return 0
+        notice = json.dumps({
+            'type': 'error',
+            'code': 'BLOCKED',
+            'message': f"Access blocked: {reason} ({target})",
+        }).encode('utf-8') + b'\n'
+        matched = []
+        with self._clients_lock:
+            for addr, info in list(self._clients.items()):
+                if _normalize_ip_key(info.get('ip', '')) == target:
+                    matched.append((info.get('username', 'Unknown'), info.get('socket')))
+        for username, sock in matched:
+            if sock:
+                try:
+                    sock.sendall(notice)
+                except OSError:
+                    pass
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            self.user_restricted.emit(username, f"Disconnected ({reason}: {target})")
+        return len(matched)
 
     def broadcast_message(self, username: str, message: str,
                           exclude: Optional[str] = None) -> None:
@@ -1383,6 +1577,20 @@ class LANChatServer(QThread):
                                             'message': d_msg,
                                         }).encode('utf-8') + b'\n')
                                         self.user_restricted.emit(username, d_msg)
+                                        return
+                                    with self._clients_lock:
+                                        cur_chat_ip = sum(
+                                            1 for k, info in self._clients.items()
+                                            if k != addr and info.get('ip') == ip
+                                        )
+                                    dc_ok, dc_msg = self._device_resource_service.validate_device_connection(ip, cur_chat_ip)
+                                    if not dc_ok:
+                                        sock.sendall(json.dumps({
+                                            'type': 'error',
+                                            'code': 'DEVICE_LIMIT',
+                                            'message': dc_msg,
+                                        }).encode('utf-8') + b'\n')
+                                        self.user_restricted.emit(username, dc_msg)
                                         return
                                 member_id = None
                                 if self._member_service:

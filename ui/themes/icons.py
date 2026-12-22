@@ -48,6 +48,8 @@ class IconName(str, Enum):
     PLUS = "plus"
     FILTER = "filter"
     BACKUP = "backup"
+    PAPERCLIP = "paperclip"
+    FOLDER = "folder"
 
 
 _SVG_PATHS: Dict[str, str] = {
@@ -201,6 +203,12 @@ _SVG_PATHS: Dict[str, str] = {
         '<ellipse cx="12" cy="5" rx="9" ry="3"/>'
         '<path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>'
         '<path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>'
+    ),
+    IconName.PAPERCLIP: (
+        '<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>'
+    ),
+    IconName.FOLDER: (
+        '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>'
     ),
 }
 
